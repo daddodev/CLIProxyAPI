@@ -448,12 +448,11 @@ The dashboard also reads the provider for reset credits and model-specific
 windows, even while inference is active. All dashboard clients share each
 account's five-minute cache. A reset invalidates pre-reset data. `refresh=1`
 cannot bypass the cache interval or provider backoff. A usage-read HTTP 429
-waits at least five minutes, then
-10, 20, and at most 30 minutes after repeated failures; a longer `Retry-After`
-deadline takes precedence. A successful read resets this backoff. These read
-limits do not put inference credentials into cooldown. Plan details and reset
-credits absent from normal responses remain unknown until an idle read supplies
-them; expired cached credit counts are not offered for redemption.
+waits at least five minutes, then 10, 20, and at most 30 minutes after repeated
+failures. A longer `Retry-After` deadline takes precedence. A successful read
+resets the backoff. These read limits do not put inference credentials into
+cooldown. Plan details and reset credits stay unknown until a provider read
+supplies them. The dashboard does not offer expired credits for redemption.
 
 The management frontend source lives in the separate
 [management-center repository](https://github.com/router-for-me/Cli-Proxy-API-Management-Center).

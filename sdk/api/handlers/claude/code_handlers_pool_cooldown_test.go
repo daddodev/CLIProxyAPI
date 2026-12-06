@@ -166,9 +166,7 @@ func TestClaudeLastCredential429AppendsPoolResetTime(t *testing.T) {
 			}
 			wantDelay := (time.Duration(seconds) * time.Second).String()
 			wantMessage := "This request would exceed your account's monthly spend limit. Please try again later. (retry after " + wantDelay + ")"
-			if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
-				t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
-			}
+			assertClaudePoolCooldownMessage(t, rec.Body.Bytes(), wantMessage)
 		})
 	}
 }
@@ -225,7 +223,20 @@ func TestClaudeLastCredential429PreservesUpstreamResetText(t *testing.T) {
 	}
 	wantDelay := (time.Duration(seconds) * time.Second).String()
 	wantMessage := "Rate limit reached. Quota will reset after 2h. (retry after " + wantDelay + ")"
-	if gotMsg := ojson.GetBytesNoCopy(rec.Body.Bytes(), "error.message").String(); gotMsg != wantMessage {
+	assertClaudePoolCooldownMessage(t, rec.Body.Bytes(), wantMessage)
+}
+
+func assertClaudePoolCooldownMessage(t *testing.T, body []byte, wantMessage string) {
+	t.Helper()
+	if got := ojson.GetBytesNoCopy(body, "error.code").String(); got != "model_cooldown" {
+		t.Fatalf("error.code = %q, want model_cooldown", got)
+	}
+	retryAt := ojson.GetBytesNoCopy(body, "error.retry_at").String()
+	if _, errParse := time.Parse(time.RFC3339Nano, retryAt); errParse != nil {
+		t.Fatalf("invalid error.retry_at %q: %v", retryAt, errParse)
+	}
+	wantMessage = "[CLIProxyAPI model_cooldown retry_at=" + retryAt + "] " + wantMessage
+	if gotMsg := ojson.GetBytesNoCopy(body, "error.message").String(); gotMsg != wantMessage {
 		t.Fatalf("error.message = %q, want %q", gotMsg, wantMessage)
 	}
 }
