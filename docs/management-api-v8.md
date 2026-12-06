@@ -444,11 +444,11 @@ after disconnection; there is no event replay requirement.
 
 Subscription usage comes primarily from ordinary inference response headers and
 Codex quota events, including observations received before a stream completes.
-Only accounts with no activity or usage observations for five minutes make a
-separate provider read. An account with no observations can be read immediately;
-a reset also invalidates pre-reset data. All dashboard clients share each
-account's read and five-minute cache. `refresh=1` cannot bypass these intervals
-or provider backoff. A usage-read HTTP 429 waits at least five minutes, then
+The dashboard also reads the provider for reset credits and model-specific
+windows, even while inference is active. All dashboard clients share each
+account's five-minute cache. A reset invalidates pre-reset data. `refresh=1`
+cannot bypass the cache interval or provider backoff. A usage-read HTTP 429
+waits at least five minutes, then
 10, 20, and at most 30 minutes after repeated failures; a longer `Retry-After`
 deadline takes precedence. A successful read resets this backoff. These read
 limits do not put inference credentials into cooldown. Plan details and reset
