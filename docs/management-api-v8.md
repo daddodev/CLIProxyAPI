@@ -451,8 +451,8 @@ cannot bypass the cache interval or provider backoff. A usage-read HTTP 429
 waits at least five minutes, then 10, 20, and at most 30 minutes after repeated
 failures. A longer `Retry-After` deadline takes precedence. A successful read
 resets the backoff. These read limits do not put inference credentials into
-cooldown. Plan details and reset credits stay unknown until a provider read
-supplies them. The dashboard does not offer expired credits for redemption.
+cooldown. Reset credits stay unknown until a provider read supplies them.
+The dashboard does not offer expired credits for redemption.
 
 The management frontend source lives in the separate
 [management-center repository](https://github.com/router-for-me/Cli-Proxy-API-Management-Center).
