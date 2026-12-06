@@ -352,6 +352,20 @@ func TestAnnotatePoolCooldownSelectionFallbackAndUnblockedGuard(t *testing.T) {
 		if !poolErr.IsModelCooldown() {
 			t.Fatal("IsModelCooldown() = false, want true")
 		}
+		var retryAt interface{ RetryAt() time.Time }
+		if !errors.As(wrapped, &retryAt) || !retryAt.RetryAt().Equal(fallbackDeadline) {
+			t.Fatalf("%T must expose the absolute pool deadline %v", wrapped, fallbackDeadline)
+		}
+		replay := claudeThreadReplayError(wrapped)
+		if statusCodeFromError(replay) != http.StatusNotFound || errorCodeFromError(replay) != "thread_not_found" {
+			t.Fatalf("expected Thread replay, got %v", replay)
+		}
+		if !errors.As(replay, &retryAt) || !retryAt.RetryAt().Equal(fallbackDeadline) {
+			t.Fatalf("%T must retain the owner's absolute deadline %v", replay, fallbackDeadline)
+		}
+		if hdr := SafeResponseHeaders(replay).Get("Retry-After"); hdr != "" {
+			t.Fatalf("an owner's deadline must not delay replay on another credential: Retry-After = %q", hdr)
+		}
 	})
 
 	t.Run("does not fall back when an eligible candidate is unblocked", func(t *testing.T) {

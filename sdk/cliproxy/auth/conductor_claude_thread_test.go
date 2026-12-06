@@ -384,6 +384,12 @@ func TestClaudeThreadOwnerUnavailableReturnsThreadNotFound(t *testing.T) {
 			if gotNotFound := clienterror.IsClaudeThreadNotFound(statusCodeFromError(errExec), errExec); gotNotFound != tc.wantNotFound {
 				t.Fatalf("IsClaudeThreadNotFound() = %v, want %v (err=%v)", gotNotFound, tc.wantNotFound, errExec)
 			}
+			if tc.cooldownOwner {
+				var deadline interface{ RetryAt() time.Time }
+				if !errors.As(errExec, &deadline) || deadline.RetryAt().IsZero() {
+					t.Fatalf("replay error %T lost the owner's cooldown deadline", errExec)
+				}
+			}
 			if tc.wantRetryAfter != "" {
 				if got := SafeResponseHeaders(errExec).Get("Retry-After"); got != tc.wantRetryAfter {
 					t.Fatalf("Retry-After = %q, want %q", got, tc.wantRetryAfter)

@@ -460,6 +460,13 @@ func (e *poolCooldownTerminalError) IsModelCooldown() bool {
 	return e != nil && !e.deadline.IsZero()
 }
 
+func (e *poolCooldownTerminalError) RetryAt() time.Time {
+	if e == nil {
+		return time.Time{}
+	}
+	return e.deadline.UTC()
+}
+
 func (e *poolCooldownTerminalError) StatusCode() int {
 	if e == nil {
 		return 0

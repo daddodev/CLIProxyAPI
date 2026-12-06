@@ -352,6 +352,31 @@ func TestClaudeModelCooldownWithoutDeadline(t *testing.T) {
 	}
 }
 
+type threadReplayCooldownTestError struct {
+	error
+	deadline time.Time
+}
+
+func (e threadReplayCooldownTestError) RetryAt() time.Time { return e.deadline }
+
+func TestClaudeThreadReplayPreservesOwnerDeadline(t *testing.T) {
+	deadline := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	handler := &ClaudeCodeAPIHandler{}
+	response := handler.toClaudeError(&interfaces.ErrorMessage{
+		StatusCode: http.StatusNotFound,
+		Error: threadReplayCooldownTestError{
+			error:    &coreauth.Error{Code: "thread_not_found", Message: "No thread state was found for the requested previous_message_id"},
+			deadline: deadline,
+		},
+	})
+	if response.Error.Details == nil || response.Error.Details.ErrorCode != "thread_not_found" {
+		t.Fatalf("missing Thread replay marker: %+v", response.Error)
+	}
+	if response.Error.RetryAt != deadline.Format(time.RFC3339Nano) || response.Error.Code != "" {
+		t.Fatalf("replay should report the owner deadline without a pool cooldown code: %+v", response.Error)
+	}
+}
+
 func TestPendingClaudeStreamErrorUsesBufferedError(t *testing.T) {
 	wantErr := &interfaces.ErrorMessage{
 		StatusCode: http.StatusBadRequest,

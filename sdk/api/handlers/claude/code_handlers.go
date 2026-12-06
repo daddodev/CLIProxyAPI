@@ -613,6 +613,14 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 	}
 	if clienterror.IsClaudeThreadNotFound(status, errors.New(errText)) {
 		response.Error.Details = &claudeErrorDetails{ErrorCode: "thread_not_found"}
+		if msg != nil {
+			var deadline interface{ RetryAt() time.Time }
+			if errors.As(msg.Error, &deadline) {
+				if retryAt := deadline.RetryAt(); !retryAt.IsZero() {
+					response.Error.RetryAt = retryAt.Format(time.RFC3339Nano)
+				}
+			}
+		}
 	}
 	if status == http.StatusTooManyRequests && msg != nil {
 		var cooldown interface {

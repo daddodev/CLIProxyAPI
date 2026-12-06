@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -66,12 +67,31 @@ func claudeThreadReplayError(err error) error {
 		return err
 	}
 	log.WithError(err).Info("Claude Thread owner credential is unavailable; asking the client to replay with thread create")
-	return &Error{
+	replay := &Error{
 		Code:       "thread_not_found",
 		Message:    "No thread state was found for the requested previous_message_id on an available credential. Replay the full conversation with thread create to start a new Thread.",
 		HTTPStatus: http.StatusNotFound,
 	}
+	var cooldown interface {
+		IsModelCooldown() bool
+		RetryAt() time.Time
+	}
+	if errors.As(err, &cooldown) && cooldown.IsModelCooldown() {
+		if deadline := cooldown.RetryAt(); !deadline.IsZero() {
+			// The owner deadline does not apply to a replay on another credential.
+			return &claudeThreadReplayCooldownError{error: replay, deadline: deadline}
+		}
+	}
+	return replay
 }
+
+type claudeThreadReplayCooldownError struct {
+	error
+	deadline time.Time
+}
+
+func (e *claudeThreadReplayCooldownError) Unwrap() error      { return e.error }
+func (e *claudeThreadReplayCooldownError) RetryAt() time.Time { return e.deadline }
 
 func shouldRewriteClaudeThreadOwnerUnavailable(err error) bool {
 	if err == nil {
