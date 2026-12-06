@@ -1,13 +1,15 @@
 package helps
 
 import (
-	"encoding/json"
+	"bytes"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -46,8 +48,9 @@ func ApplyPayloadConfigWithRequest(cfg *config.Config, model, protocol, fromProt
 }
 
 // ApplyPayloadConfigWithRequestDoc applies payload config in place on doc using source protocol and request header gates.
-func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header) {
-	_ = ApplyPayloadConfigWithRequestTrackedDoc(cfg, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, "")
+// Source model IDs can also be matched alongside the upstream and requested names.
+func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, sourceModelIDs ...string) {
+	applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, sourceModelIDs)
 }
 
 // ApplyPayloadConfigWithRequestForExecutor applies payload config with explicit target executor context.
@@ -101,10 +104,19 @@ func ApplyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, trackedPaths...)
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, nil, trackedPaths...)
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, trackedPaths ...string) (map[string]bool, bool) {
+type payloadRuleHooks struct {
+	onOverride func(string)
+	onFilter   func(string)
+}
+
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, trackedPaths ...string) (map[string]bool, bool) {
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, sourceModelIDs, payloadRuleHooks{}, trackedPaths...)
+}
+
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooks(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, sourceModelIDs []string, hooks payloadRuleHooks, trackedPaths ...string) (map[string]bool, bool) {
 	payloadConfigEvaluations.Add(1)
 	touched := make(map[string]bool)
 	if doc == nil || doc.Len() == 0 {
@@ -143,11 +155,11 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 	}
 
 	rules := cfg.Payload
-	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Filter) != 0
+	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if hasPayloadRules {
 		model = strings.TrimSpace(model)
-		requestedModel = strings.TrimSpace(requestedModel)
-		if model != "" || requestedModel != "" {
+		candidates := payloadModelCandidates(model, requestedModel, sourceModelIDs...)
+		if len(candidates) > 0 {
 			toolsPath := buildPayloadPath(root, "tools")
 			toolChoicePath := buildPayloadPath(root, "tool_choice")
 			autoInjectedToolIdx := -1
@@ -201,7 +213,6 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 					}
 				}
 			}
-			candidates := payloadModelCandidates(model, requestedModel)
 			appliedDefaults := make(map[string]struct{})
 			var createdByDefault map[string]struct{}
 			var initialArrayLengths map[string]int
@@ -344,6 +355,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 							mutated = true
 						}
 						if applied {
+							if hooks.onOverride != nil {
+								hooks.onOverride(resolvedPath)
+							}
 							noteRuleWrite(resolvedPath)
 						}
 					}
@@ -370,9 +384,22 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 							mutated = true
 						}
 						if applied {
+							if hooks.onOverride != nil {
+								hooks.onOverride(resolvedPath)
+							}
 							noteRuleWrite(resolvedPath)
 						}
 					}
+				}
+			}
+			// Replace selected strings after overrides and before final field deletion.
+			for i := range rules.Replace {
+				rule := &rules.Replace[i]
+				if rule.Validate() != nil || !payloadModelRulesMatchDoc(rule.Models, protocol, fromProtocol, headers, doc, root, candidates) {
+					continue
+				}
+				if replacePayloadTextDoc(doc, protocol, root, rule, i, noteRuleWrite) {
+					mutated = true
 				}
 			}
 			// Apply filter rules: remove matching paths from payload.
@@ -389,6 +416,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 					resolvedPaths := resolvePayloadRulePathsDoc(doc, fullPath)
 					for idx := len(resolvedPaths) - 1; idx >= 0; idx-- {
 						resolvedPath := resolvedPaths[idx]
+						if hooks.onFilter != nil {
+							hooks.onFilter(resolvedPath)
+						}
 						existed := doc.Get(resolvedPath).Exists()
 						if errDel := doc.Delete(resolvedPath); errDel != nil {
 							continue
@@ -401,6 +431,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 					}
 				}
 			}
+			// Codex compatibility (#7270/#7384): reconcile only untouched automatic
+			// image tools against the configured reasoning and route. Preserve explicit
+			// tool edits and selection, and never evaluate payload rules a second time.
 			if autoInjectedToolIdx >= 0 && !(userWroteToolChoice && docToolChoiceSelectsImageGeneration(doc, toolChoicePath)) {
 				if codexConfiguredPayloadIncompatibleWithAutoImageGenDoc(doc, root, model, auth, headers) {
 					if retractAutoInjectedImageGenerationToolAtIndexDoc(doc, toolsPath, autoInjectedToolIdx, originalHadEmptyTools) {
@@ -570,20 +603,7 @@ func payloadModelRulesMatchDoc(rules []config.PayloadModelRule, protocol string,
 	}
 	for _, model := range models {
 		for _, entry := range rules {
-			name := strings.TrimSpace(entry.Name)
-			if name == "" {
-				continue
-			}
-			if ep := strings.TrimSpace(entry.Protocol); ep != "" && protocol != "" && !strings.EqualFold(ep, protocol) {
-				continue
-			}
-			if !payloadFromProtocolMatches(entry.FromProtocol, fromProtocol) {
-				continue
-			}
-			if !payloadHeadersMatch(headers, entry.Headers) {
-				continue
-			}
-			if !matchModelPattern(name, model) {
+			if !payloadModelSelectorMatches(entry, model, protocol, fromProtocol, headers) {
 				continue
 			}
 			if payloadModelRuleConditionsMatchDoc(doc, root, entry) {
@@ -592,6 +612,11 @@ func payloadModelRulesMatchDoc(rules []config.PayloadModelRule, protocol string,
 		}
 	}
 	return false
+}
+
+func payloadModelSelectorMatches(entry config.PayloadModelRule, model, protocol, fromProtocol string, headers http.Header) bool {
+	name, ep := strings.TrimSpace(entry.Name), strings.TrimSpace(entry.Protocol)
+	return name != "" && (ep == "" || protocol == "" || strings.EqualFold(ep, protocol)) && payloadFromProtocolMatches(entry.FromProtocol, fromProtocol) && payloadHeadersMatch(headers, entry.Headers) && matchModelPattern(name, model)
 }
 
 func payloadModelRuleConditionsMatchDoc(doc *ojson.Doc, root string, rule config.PayloadModelRule) bool {
@@ -664,7 +689,7 @@ func payloadNotExistConditionsMatchDoc(doc *ojson.Doc, root string, paths []stri
 
 func payloadPathMatchesValueDoc(doc *ojson.Doc, path string, value any) bool {
 	for _, resolvedPath := range resolvePayloadRulePathsDoc(doc, path) {
-		result := doc.Get(resolvedPath)
+		result := payloadGetPathDoc(doc, resolvedPath)
 		if !result.Exists() {
 			continue
 		}
@@ -677,7 +702,7 @@ func payloadPathMatchesValueDoc(doc *ojson.Doc, path string, value any) bool {
 
 func payloadPathExistsDoc(doc *ojson.Doc, path string) bool {
 	for _, resolvedPath := range resolvePayloadRulePathsDoc(doc, path) {
-		result := doc.Get(resolvedPath)
+		result := payloadGetPathDoc(doc, resolvedPath)
 		if result.Exists() && result.Type != ojson.Null {
 			return true
 		}
@@ -687,7 +712,7 @@ func payloadPathExistsDoc(doc *ojson.Doc, path string) bool {
 
 func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := ojson.GetBytesNoCopy(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if !result.Exists() {
 			continue
 		}
@@ -700,7 +725,7 @@ func payloadPathMatchesValue(payload []byte, path string, value any) bool {
 
 func payloadPathExists(payload []byte, path string) bool {
 	for _, resolvedPath := range resolvePayloadRulePaths(payload, path) {
-		result := ojson.GetBytesNoCopy(payload, resolvedPath)
+		result := payloadGetPathBytes(payload, resolvedPath)
 		if result.Exists() && result.Type != ojson.Null {
 			return true
 		}
@@ -709,6 +734,9 @@ func payloadPathExists(payload []byte, path string) bool {
 }
 
 func payloadResultEquals(result ojson.Result, value any) bool {
+	if eq, handled := payloadResultEqualsFast(result, value); handled {
+		return eq
+	}
 	actual, ok := normalizedPayloadResult(result)
 	if !ok {
 		return false
@@ -744,7 +772,7 @@ func normalizedPayloadValue(value any) (any, bool) {
 }
 
 func normalizedPayloadJSON(data []byte) (any, bool) {
-	if len(strings.TrimSpace(string(data))) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, false
 	}
 	var out any
@@ -816,13 +844,13 @@ func payloadHeaderValues(headers http.Header, key string) []string {
 	return values
 }
 
-func payloadModelCandidates(model, requestedModel string) []string {
+func payloadModelCandidates(model, requestedModel string, sourceModelIDs ...string) []string {
 	model = strings.TrimSpace(model)
 	requestedModel = strings.TrimSpace(requestedModel)
-	if model == "" && requestedModel == "" {
+	if model == "" && requestedModel == "" && len(sourceModelIDs) == 0 {
 		return nil
 	}
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 3+len(sourceModelIDs))
 	seen := make(map[string]struct{}, 3)
 	addCandidate := func(value string) {
 		value = strings.TrimSpace(value)
@@ -847,6 +875,12 @@ func payloadModelCandidates(model, requestedModel string) []string {
 		}
 		if parsed.HasSuffix {
 			addCandidate(requestedModel)
+		}
+	}
+	// Selectors are case-sensitive, so keep the canonical source spelling even if the request differs only by case.
+	for _, id := range sourceModelIDs {
+		if id := strings.TrimSpace(id); id != "" && !slices.Contains(candidates, id) {
+			candidates = append(candidates, id)
 		}
 	}
 	return candidates
@@ -1105,18 +1139,6 @@ func splitPayloadLogical(query, operator string) []string {
 	}
 	parts = append(parts, strings.TrimSpace(query[start:]))
 	return parts
-}
-
-func payloadQueryTermMatches(item ojson.Result, term string) bool {
-	term = strings.TrimSpace(term)
-	if term == "" || item.Raw == "" {
-		return false
-	}
-	wrapped := make([]byte, 0, len(item.Raw)+2)
-	wrapped = append(wrapped, '[')
-	wrapped = append(wrapped, item.Raw...)
-	wrapped = append(wrapped, ']')
-	return ojson.GetBytesNoCopy(wrapped, "#("+term+")").Exists()
 }
 
 func removeToolTypeFromPayloadWithRootDoc(doc *ojson.Doc, root string, toolType string) bool {
