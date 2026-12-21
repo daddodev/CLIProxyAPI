@@ -1,0 +1,68 @@
+{
+  "claude": [
+    {
+      "id": "claude-opus-5-6",
+      "native_capabilities": {
+        "web_search": true
+      },
+      "object": "model",
+      "created": 1797897600,
+      "owned_by": "anthropic",
+      "type": "claude",
+      "display_name": "Claude Opus 5.6",
+      "description": "Anthropic's current Opus model; thinking is always on and effort controls its depth",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "zero_allowed": false,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "native_capabilities": {
+        "web_search": true
+      },
+      "object": "model",
+      "created": 1797897600,
+      "owned_by": "anthropic",
+      "type": "claude",
+      "display_name": "Claude Sonnet 5.6",
+      "description": "Anthropic's current Sonnet model; thinking is always on and effort controls its depth",
+      "context_length": 1000000,
+      "max_completion_tokens": 128000,
+      "thinking": {
+        "zero_allowed": false,
+        "dynamic_allowed": true,
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    }
+  ]
+}
