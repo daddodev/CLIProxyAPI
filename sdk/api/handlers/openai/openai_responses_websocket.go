@@ -790,6 +790,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if h == nil || h.AuthManager == nil {
 			return nil, false, false
 		}
+		if h.AuthManager.HomeEnabled() {
+			if auth, ok := h.AuthManager.GetExecutionSessionAuthByID(passthroughSessionID, authID); ok {
+				return auth, true, true
+			}
+		}
 		// Prefer the current manager view so hot-reloaded transport eligibility is
 		// observed even when the execution session still holds an older auth snapshot.
 		if auth, ok := h.AuthManager.GetByID(authID); ok {
@@ -815,13 +820,18 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}
 	rememberPinnedAuth := func(authID string, modelName string) {
 		authID = strings.TrimSpace(authID)
-		auth, ok := sessionAuthByID(authID)
+		auth, homeRuntime, ok := sessionAuthByIDWithSource(authID)
 		if authID == "" || !ok || auth == nil {
 			return
 		}
 		pinnedAuthID = authID
 		providerKey := strings.ToLower(strings.TrimSpace(auth.Provider))
-		_, modelKey := responsesWebsocketProviderSetForModel(responsesWebsocketResolvedModelName(modelName))
+		var modelKey string
+		if homeRuntime {
+			modelKey = responsesWebsocketBaseModelKey(modelName)
+		} else {
+			_, modelKey = responsesWebsocketProviderSetForModel(h.responsesWebsocketResolvedModelName(modelName))
+		}
 		if providerKey != "" {
 			pinnedAuthByProvider[providerKey] = responsesWebsocketPinnedAuthState{authID: authID, modelKey: modelKey}
 		}
@@ -944,7 +954,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 		}
 		if pinnedAuthID == "" {
-			providerSet, _ := responsesWebsocketProviderSetForModel(responsesWebsocketResolvedModelName(requestModelName))
+			providerSet, _ := responsesWebsocketProviderSetForModel(h.responsesWebsocketResolvedModelName(requestModelName))
 			if len(providerSet) == 1 {
 				for providerKey := range providerSet {
 					state, ok := pinnedAuthByProvider[providerKey]
@@ -996,7 +1006,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		observedCompactionReplayAuthID := ""
 		observedCompactionSupported := false
 		if observedCompaction.modelName != "" &&
-			responsesWebsocketResolvedModelName(observedCompaction.modelName) == responsesWebsocketResolvedModelName(requestModelName) {
+			h.responsesWebsocketResolvedModelName(observedCompaction.modelName) == h.responsesWebsocketResolvedModelName(requestModelName) {
 			if isPluginExecutorRoute {
 				if observedCompaction.pluginID != "" && observedCompaction.pluginID == pluginExecutorID {
 					observedCompactionSupported = true
@@ -1212,6 +1222,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 			}
 			cliCtx = cliproxyexecutor.WithLocalWebsocketTurnTracker(cliCtx)
+			cliCtx = cliproxyexecutor.WithDuplexWebsocketTerminalErrorTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithWebsocketInputEpoch(cliCtx, &inputEpoch, msgEpoch)
 			if duplexInput != nil {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
@@ -1263,6 +1274,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				preserveNativeOutput.Store(false)
 				codexDuplexStream.Store(false)
 				cliproxyexecutor.ResetLocalWebsocketTurn(cliCtx)
+				cliproxyexecutor.ResetDuplexWebsocketTerminalErrorTracker(cliCtx)
 				authID = strings.TrimSpace(authID)
 				if authID == "" || h == nil || h.AuthManager == nil {
 					return
@@ -1332,6 +1344,17 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
+				if codexDuplexStream.Load() &&
+					!cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx) &&
+					downstreamCommitted.Load() &&
+					isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+					if !turnDisconnectState.hasAlternativeTarget(h, lastAttemptedAuthID) {
+						return false
+					}
+					replayClosing.Store(true)
+					replayedPinnedAuthFailure = true
+					return true
+				}
 				if !nativeWebsocketPassthrough || !pinnedAuthAttempted {
 					return false
 				}
@@ -1384,6 +1407,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					preserveCompletionOutput: preserveNativeOutput.Load,
 					duplexStream: func() bool {
 						return codexDuplexStream.Load() && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)
+					},
+					duplexTerminalErrorChunk: func(chunkSeq uint64) bool {
+						return cliproxyexecutor.IsDuplexWebsocketTerminalErrorChunk(cliCtx, chunkSeq)
 					},
 					toolCacheTurn:      toolCacheTurn,
 					suppressError:      replayPinnedAuthFailure,
@@ -1503,7 +1529,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			lastRequest = nextLastRequest
 			lastResponseOutput = completedOutput
 			if inputContainsFullTranscript(util.ParseGJSONBytesNoCopy(completedOutput)) {
-				_, modelKey := responsesWebsocketProviderSetForModel(responsesWebsocketResolvedModelName(modelName))
+				_, modelKey := responsesWebsocketProviderSetForModel(h.responsesWebsocketResolvedModelName(modelName))
 				if isPluginExecutorRoute {
 					observedCompaction = responsesWebsocketObservedCompactionState{
 						modelName: modelName,
@@ -1523,7 +1549,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			} else if observedCompaction.modelName != "" {
 				targetMismatch := false
 				currentProvider, currentTargetModel := handlers.PreparedStreamProviderRoute(executionParent)
-				if responsesWebsocketResolvedModelName(observedCompaction.modelName) != responsesWebsocketResolvedModelName(modelName) {
+				if h.responsesWebsocketResolvedModelName(observedCompaction.modelName) != h.responsesWebsocketResolvedModelName(modelName) {
 					targetMismatch = true
 				} else if isPluginExecutorRoute {
 					if pluginExecutorID != observedCompaction.pluginID {

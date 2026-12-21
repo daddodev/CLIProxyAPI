@@ -30,6 +30,7 @@ auths/*
 
 # Documentation
 docs/*
+!docs/codex-persistent.md
 !docs/management-api-v8.md
 !docs/usage-import.md
 !docs/usage-attribution.md

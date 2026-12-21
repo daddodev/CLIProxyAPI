@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	fileauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
@@ -21,16 +21,16 @@ import (
 func TestQuotaLimitPatchValidation(t *testing.T) {
 	for _, key := range []string{coreauth.QuotaLimitPercentKey, coreauth.QuotaFiveHourRemainingPercentKey, coreauth.QuotaWeeklyRemainingPercentKey} {
 		for _, raw := range []string{"0", "20.5", "100", "null"} {
-			if _, err := normalizeAuthFilePatchFields(map[string]json.RawMessage{key: json.RawMessage(raw)}); err != nil {
+			if _, err := fileauth.ParseCredentialFieldPatch(map[string]json.RawMessage{key: json.RawMessage(raw)}); err != nil {
 				t.Fatalf("%s=%s: %v", key, raw, err)
 			}
 		}
 		for _, raw := range []string{"-1", "101", `"20"`, "true", "{}", "1e1000"} {
-			if _, err := normalizeAuthFilePatchFields(map[string]json.RawMessage{key: json.RawMessage(raw)}); err == nil {
+			if _, err := fileauth.ParseCredentialFieldPatch(map[string]json.RawMessage{key: json.RawMessage(raw)}); err == nil {
 				t.Fatalf("accepted %s=%s", key, raw)
 			}
 		}
-		if _, err := normalizeAuthFilePatchFields(map[string]json.RawMessage{key + ".x": json.RawMessage("20")}); err == nil {
+		if _, err := fileauth.ParseCredentialFieldPatch(map[string]json.RawMessage{key + ".x": json.RawMessage("20")}); err == nil {
 			t.Fatalf("accepted nested limit %s", key)
 		}
 	}

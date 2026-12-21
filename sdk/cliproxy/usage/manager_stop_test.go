@@ -10,7 +10,7 @@ type countingPlugin struct{ n atomic.Int64 }
 
 func (p *countingPlugin) HandleUsage(context.Context, Record) { p.n.Add(1) }
 
-func TestStopWaitsForQueuedRecords(t *testing.T) {
+func TestStopAndDoneDrainQueuedRecords(t *testing.T) {
 	m := NewManager(0)
 	plugin := &countingPlugin{}
 	m.Register(plugin)
@@ -19,7 +19,8 @@ func TestStopWaitsForQueuedRecords(t *testing.T) {
 		m.Publish(context.Background(), Record{Provider: "claude", Model: "m"})
 	}
 	m.Stop()
+	<-m.Done()
 	if got := plugin.n.Load(); got != 500 {
-		t.Fatalf("delivered %d records before Stop returned, want 500", got)
+		t.Fatalf("delivered %d records before Done closed, want 500", got)
 	}
 }

@@ -26,6 +26,7 @@ import (
 type responsesWebsocketForwardOptions struct {
 	preserveCompletionOutput func() bool
 	duplexStream             func() bool
+	duplexTerminalErrorChunk func(uint64) bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*interfaces.ErrorMessage) bool
 	onDownstreamCommit       func()
@@ -145,6 +146,54 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 		return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, cause
 	}
 
+	var receivedDataChunkSeq uint64
+	hasDuplexPairedTerminalError := func() bool {
+		if opts.duplexStream == nil || !opts.duplexStream() {
+			return false
+		}
+		if opts.duplexTerminalErrorChunk != nil {
+			return opts.duplexTerminalErrorChunk(receivedDataChunkSeq)
+		}
+		return true
+	}
+
+	// waitForDuplexTerminalError waits for a Codex duplex stream producer to
+	// deliver its paired terminal StreamChunk.Err (recording credential cooldown
+	// synchronously in the auth conductor before sending on errs) prior to
+	// canceling the stream context or closing the downstream socket.
+	waitForDuplexTerminalError := func(payloadErrMsg *interfaces.ErrorMessage) (*interfaces.ErrorMessage, bool) {
+		if !hasDuplexPairedTerminalError() || errs == nil {
+			return payloadErrMsg, false
+		}
+		var reqDone <-chan struct{}
+		if c != nil && c.Request != nil {
+			reqDone = c.Request.Context().Done()
+		}
+		for errs != nil {
+			select {
+			case <-reqDone:
+				return payloadErrMsg, true
+			case streamErrMsg, ok := <-errs:
+				if !ok {
+					errs = nil
+					break
+				}
+				if streamErrMsg != nil {
+					return streamErrMsg, false
+				}
+				return payloadErrMsg, false
+			case _, ok := <-data:
+				if !ok {
+					if pendingErrMsg, hasPending := handlers.PendingStreamError(errs); hasPending && pendingErrMsg != nil {
+						return pendingErrMsg, false
+					}
+					return payloadErrMsg, false
+				}
+			}
+		}
+		return payloadErrMsg, false
+	}
+
 	for {
 		select {
 		case interruptPayload := <-localFrames:
@@ -220,6 +269,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, nil
 			}
 
+			receivedDataChunkSeq++
 			// A queued local interrupt belongs to an in-flight HTTP turn:
 			// consume it before forwarding more upstream payload. Once the
 			// turn ended the frame can only be stale, so reject it.
@@ -247,7 +297,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			for i := range payloads {
 				eventType := ojson.GetBytesNoCopy(payloads[i], "type").String()
 				if eventType == "response.subscription_usage" ||
-					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c)) {
+					(eventType == "response.metadata" && !isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)) {
 					continue
 				}
 				if eventType == "response.created" {
@@ -280,8 +330,9 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				// same socket and must still consult the replay guard.
 				if eventType == wsEventTypeError {
 					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
-					preserveErrorEvent := responseStarted && opts.duplexStream != nil && opts.duplexStream() &&
-						(errMsg == nil || !isResponsesWebsocketQuotaOrCooldownError(errMsg.Error))
+					duplex := opts.duplexStream != nil && opts.duplexStream()
+					isDuplexTerminalQuota := errMsg != nil && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) && hasDuplexPairedTerminalError()
+					preserveErrorEvent := responseStarted && duplex && !isDuplexTerminalQuota
 					if preserveErrorEvent {
 						turnEnded = true
 						if errMsg != nil && h != nil {
@@ -293,6 +344,13 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
 						}
 						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							if isResponsesWebsocketQuotaOrCooldownError(payloadErrMsg.Error) {
+								var ctxDone bool
+								payloadErrMsg, ctxDone = waitForDuplexTerminalError(payloadErrMsg)
+								if ctxDone {
+									return handleContextDone()
+								}
+							}
 							cancel(payloadErrMsg.Error)
 							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
 						}
@@ -311,10 +369,38 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				} else if eventType == "response.failed" {
 					// A failed response ends the turn without a completion
 					// identity; only its local-interrupt window closes.
-					turnEnded = true
+					// Known credential quota/cooldown errors are not recoverable on
+					// the same socket and must still consult the replay guard and
+					// route through terminal error normalization.
+					errMsg := responsesWebsocketErrorMessageFromPayload(payloads[i])
+					duplex := opts.duplexStream != nil && opts.duplexStream()
+					if errMsg != nil && isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) && (!duplex || hasDuplexPairedTerminalError()) {
+						payloadErrMsg = errMsg
+						if h != nil {
+							h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), payloadErrMsg)
+						}
+						if opts.suppressError != nil && opts.suppressError(payloadErrMsg) {
+							var ctxDone bool
+							payloadErrMsg, ctxDone = waitForDuplexTerminalError(payloadErrMsg)
+							if ctxDone {
+								return handleContextDone()
+							}
+							cancel(payloadErrMsg.Error)
+							return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, nil
+						}
+					} else {
+						turnEnded = true
+					}
 				}
 				markAPIResponseTimestamp(c)
 				if payloadErrMsg != nil {
+					if isResponsesWebsocketQuotaOrCooldownError(payloadErrMsg.Error) {
+						var ctxDone bool
+						payloadErrMsg, ctxDone = waitForDuplexTerminalError(payloadErrMsg)
+						if ctxDone {
+							return handleContextDone()
+						}
+					}
 					if matched, errClose := writer.closeForUpstreamError(payloadErrMsg.Error); matched {
 						cancel(payloadErrMsg.Error)
 						if errClose != nil {
@@ -597,7 +683,7 @@ func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
 	if body == "" || !ojson.Valid(body) {
 		return false
 	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+	for _, path := range []string{"error.type", "type", "error_type", "response.error.type", "response.error_type", "body.error.type", "body.error_type"} {
 		switch strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String())) {
 		case "usage_limit_reached", "model_cooldown":
 			return true
@@ -605,7 +691,19 @@ func isResponsesWebsocketQuotaOrCooldownError(err error) bool {
 	}
 	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
 		switch strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String())) {
-		case "usage_limit_reached", "model_cooldown":
+		case "usage_limit_reached", "model_cooldown", "subscription_sharing_usage_limit_exceeded":
+			return true
+		}
+	}
+	return false
+}
+
+func isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload []byte) bool {
+	if len(payload) == 0 || !ojson.ValidBytes(payload) {
+		return false
+	}
+	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+		if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(payload, path).String()), "subscription_sharing_usage_limit_exceeded") {
 			return true
 		}
 	}
@@ -1323,17 +1421,22 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 	} else if respErrorNode := ojson.GetBytesNoCopy(payload, "response.error"); respErrorNode.Exists() && respErrorNode.IsObject() {
 		rawErr = []byte(respErrorNode.Raw)
 		promotedFromResponse = true
-	} else if isTOS {
+	} else if isTOS || isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) {
 		return buildResponsesWebsocketErrorPayload(errMsg)
 	} else {
 		return payload, nil
 	}
+	needsStatus429 := isResponsesWebsocketSubscriptionSharingUsageLimitPayload(payload) &&
+		int(ojson.GetBytesNoCopy(payload, "status").Int()) != http.StatusTooManyRequests
 	_, needsCodeRewrite := resolvedResponsesWebsocketErrorCode(rawErr)
-	if !needsCodeRewrite && !isTOS && !promotedFromResponse {
+	if !needsCodeRewrite && !isTOS && !promotedFromResponse && !needsStatus429 {
 		return payload, nil
 	}
 	payloadDoc := ojson.NewDoc(payload)
 	if promotedFromResponse {
+		if errSet := payloadDoc.Set("type", wsEventTypeError); errSet != nil {
+			return nil, errSet
+		}
 		if errDel := payloadDoc.Delete("response"); errDel != nil {
 			return nil, errDel
 		}
@@ -1348,6 +1451,15 @@ func normalizeResponsesWebsocketTerminalErrorPayload(payload []byte, errMsg *int
 		}
 	} else if promotedFromResponse {
 		if errSet := payloadDoc.SetRawBytes("error", rawErr); errSet != nil {
+			return nil, errSet
+		}
+	}
+	if needsStatus429 {
+		if errSet := payloadDoc.Set("status", http.StatusTooManyRequests); errSet != nil {
+			return nil, errSet
+		}
+	} else if promotedFromResponse && int(ojson.GetBytesNoCopy(payload, "status").Int()) <= 0 && errMsg != nil && errMsg.StatusCode > 0 {
+		if errSet := payloadDoc.Set("status", errMsg.StatusCode); errSet != nil {
 			return nil, errSet
 		}
 	}
