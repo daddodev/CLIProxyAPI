@@ -390,7 +390,6 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if errValidate := validateModelsCatalog(&parsed); errValidate != nil {
 		return nil, errValidate
 	}
-	addForkModels(&parsed)
 	modelsCatalogStore.mu.Lock()
 	old := modelsCatalogStore.data
 	if len(parsed.Meta) == 0 && old != nil {

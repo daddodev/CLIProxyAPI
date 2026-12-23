@@ -324,26 +324,14 @@ func claudeCanonicalModel(model string) string {
 
 // claudeModelHasPerTurnEffort reports models whose 2.1.351 catalog capability
 // per_turn_effort puts per-turn-control-2026-07-01 on every first-party request.
-// Fork-only: Opus 5.6 and Sonnet 5.6 keep the 5.5 request surface (preserved
-// thinking, per-turn effort, progress display), so the 5.5 checks cover them.
 func isClaudeOpus55Model(model string) bool {
 	model = claudeCanonicalModel(model)
-	for _, id := range []string{"claude-opus-5-5", "claude-opus-5-6"} {
-		if model == id || strings.HasPrefix(model, id+"[") {
-			return true
-		}
-	}
-	return false
+	return model == "claude-opus-5-5" || strings.HasPrefix(model, "claude-opus-5-5[")
 }
 
 func isClaudeSonnet55Model(model string) bool {
 	model = claudeCanonicalModel(model)
-	for _, id := range []string{"claude-sonnet-5-5", "claude-sonnet-5-6"} {
-		if model == id || strings.HasPrefix(model, id+"-") || strings.HasPrefix(model, id+"[") {
-			return true
-		}
-	}
-	return false
+	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
 }
 
 func isClaudeSonnet5Model(model string) bool {
