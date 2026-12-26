@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,8 +15,10 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageupdates"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -83,6 +84,8 @@ type usageResetOption struct {
 }
 
 type usageAccount struct {
+	ProUnits map[string]int `json:"pro_units,omitempty"`
+
 	Priority                      int           `json:"priority"`
 	QuotaLimitPercent             float64       `json:"quota_limit_percent"`
 	QuotaFiveHourRemainingPercent float64       `json:"quota_5h_remaining_percent"`
@@ -108,8 +111,8 @@ type usageAccount struct {
 type combinedWindow struct {
 	Kind              string     `json:"kind"`
 	Label             string     `json:"label"`
-	UsedPercent       float64    `json:"used_percent"`
-	CapacityPercent   float64    `json:"capacity_percent"`
+	UsedPercent       *float64   `json:"used_percent"`
+	CapacityPercent   *float64   `json:"capacity_percent"`
 	ReportingAccounts int        `json:"reporting_accounts"`
 	NextResetAt       *time.Time `json:"next_reset_at"`
 }
@@ -125,6 +128,8 @@ type usageProvider struct {
 
 // usageProbe is one cached upstream read for an account.
 type usageProbe struct {
+	savedProfile, liveProfile claudeUsageProfile
+
 	at            time.Time
 	plan          string
 	windows       []usageWindow
@@ -311,7 +316,7 @@ func (h *Handler) usageLimitsSnapshot(ctx context.Context, now time.Time, force 
 			continue
 		}
 		entry.AccountCount = len(entry.Accounts)
-		entry.Windows = combineUsageWindows(entry.Accounts, now)
+		entry.Windows = combineUsageWindows(provider, entry.Accounts, now)
 		for _, account := range entry.Accounts {
 			if account.Resets != nil && !account.Disabled {
 				entry.ResetsAvailable += account.Resets.Available
@@ -437,6 +442,13 @@ func (h *Handler) usageAccountFor(ctx context.Context, auth *coreauth.Auth, now 
 	} else {
 		account.Windows = mergeUsageWindows(account.Windows, observedUsageWindows(windows, auth.Quota.ObservedAt, "headers", false, now))
 	}
+	if strings.EqualFold(auth.Provider, "claude") {
+		profile := savedClaudeProfile(auth)
+		if probe != nil && probe.savedProfile == profile && probe.liveProfile.account != "" {
+			profile = probe.liveProfile
+		}
+		account.Plan, account.ProUnits = profile.capacity()
+	}
 	if len(account.Windows) == 0 && account.Error != "" && account.Status == "ok" {
 		account.Status = "error"
 	}
@@ -531,10 +543,66 @@ func mergeUsageWindows(preferred, supplemental []usageWindow) []usageWindow {
 	return out
 }
 
-func combineUsageWindows(accounts []usageAccount, now time.Time) []combinedWindow {
+// Read the current grant on every snapshot, even when usage is cached.
+type claudeUsageProfile struct {
+	account, org, refreshed, organizationType, tier string
+}
+
+func savedClaudeProfile(auth *coreauth.Auth) claudeUsageProfile {
+	return claudeUsageProfile{
+		account:          usageMetadataString(auth, "account_uuid"),
+		org:              usageMetadataString(auth, "organization_uuid"),
+		refreshed:        usageMetadataString(auth, "last_refresh"),
+		organizationType: usageMetadataString(auth, "organization_type"),
+		tier:             usageMetadataString(auth, "rate_limit_tier"),
+	}
+}
+
+// A persisted grant may predate an upgrade. Check it once on the first
+// successful usage probe. A subsequent OAuth refresh supersedes this snapshot.
+func (h *Handler) checkClaudeProfile(ctx context.Context, auth *coreauth.Auth, probe *usageProbe) {
+	saved := savedClaudeProfile(auth)
+	if saved.account == "" || saved.org == "" {
+		return
+	}
+	probe.savedProfile = saved
+	resp, err := h.usageUpstreamCall(ctx, auth, http.MethodGet, claudeauth.ProfileURL, nil)
+	if err != nil || resp.status != http.StatusOK || !ojson.ValidBytes(resp.body) {
+		return
+	}
+	root := ojson.ParseBytes(resp.body)
+	org := root.Get("organization")
+	if root.Get("account.uuid").String() != saved.account || org.Get("uuid").String() != saved.org {
+		return
+	}
+	probe.liveProfile = claudeUsageProfile{account: saved.account, organizationType: org.Get("organization_type").String(), tier: org.Get("rate_limit_tier").String()}
+}
+
+// https://claude.com/pricing publishes separate session and weekly limits.
+func (p claudeUsageProfile) capacity() (string, map[string]int) {
+	org, tier := strings.ToLower(p.organizationType), strings.ToLower(p.tier)
+	switch {
+	case (org == "claude_pro" && (tier == "" || tier == "default_claude_ai")) || (tier == "default_claude_pro" && (org == "" || org == "claude_pro")):
+		return "Pro", map[string]int{windowFiveHour: 1, windowWeekly: 1}
+	case (org == "" || org == "claude_max") && tier == "default_claude_max_5x":
+		return "Max 5x", map[string]int{windowFiveHour: 5, windowWeekly: 5}
+	case (org == "" || org == "claude_max") && tier == "default_claude_max_20x":
+		return "Max 20x", map[string]int{windowFiveHour: 20, windowWeekly: 20}
+	case org == "claude_ultra":
+		return "Ultra", map[string]int{windowWeekly: 10}
+	case org == "claude_max":
+		return "Max · capacity unknown", nil
+	default:
+		return "Capacity unknown", nil
+	}
+}
+
+func combineUsageWindows(provider string, accounts []usageAccount, now time.Time) []combinedWindow {
 	combined := make([]combinedWindow, 0, 2)
 	for _, kind := range []string{windowFiveHour, windowWeekly} {
 		window := combinedWindow{Kind: kind, Label: usageWindowLabel(kind, 0)}
+		var used, capacity float64
+		reported := false
 		for _, account := range accounts {
 			if account.Disabled {
 				continue
@@ -543,9 +611,17 @@ func combineUsageWindows(accounts []usageAccount, now time.Time) []combinedWindo
 				if w.Kind != kind {
 					continue
 				}
+				reported = true
+				units := 1
+				if provider == "claude" {
+					units = account.ProUnits[kind]
+					if units == 0 {
+						break
+					}
+				}
 				window.ReportingAccounts++
-				window.UsedPercent += w.UsedPercent
-				window.CapacityPercent += 100
+				used += w.UsedPercent * float64(units)
+				capacity += 100 * float64(units)
 				if w.ResetsAt != nil && w.ResetsAt.After(now) && (window.NextResetAt == nil || w.ResetsAt.Before(*window.NextResetAt)) {
 					resetAt := *w.ResetsAt
 					window.NextResetAt = &resetAt
@@ -553,7 +629,10 @@ func combineUsageWindows(accounts []usageAccount, now time.Time) []combinedWindo
 				break
 			}
 		}
-		if window.ReportingAccounts > 0 {
+		if capacity > 0 {
+			window.UsedPercent, window.CapacityPercent = &used, &capacity
+		}
+		if reported {
 			combined = append(combined, window)
 		}
 	}
@@ -657,7 +736,7 @@ func usageWindowsFromSignals(provider string, quota coreauth.QuotaState, now tim
 	case "claude":
 		for _, spec := range []struct{ prefix, kind string }{{"5h", windowFiveHour}, {"7d", windowWeekly}} {
 			utilization, ok := number("Anthropic-Ratelimit-Unified-" + spec.prefix + "-Utilization")
-			if !ok {
+			if !ok || math.IsNaN(utilization) || utilization < 0 || utilization > 1 {
 				continue
 			}
 			minutes := int64(300)
@@ -776,6 +855,11 @@ func (h *Handler) probeUsage(ctx context.Context, auth *coreauth.Auth, previous 
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "claude":
 		errProbe = h.probeClaudeUsage(ctx, auth, probe)
+		if previous != nil && previous.savedProfile.account != "" {
+			probe.savedProfile, probe.liveProfile = previous.savedProfile, previous.liveProfile
+		} else if errProbe == nil {
+			h.checkClaudeProfile(ctx, auth, probe)
+		}
 	case "codex":
 		errProbe = h.probeCodexUsage(ctx, auth, probe)
 	}
@@ -849,9 +933,6 @@ func (h *Handler) probeClaudeUsage(ctx context.Context, auth *coreauth.Auth, pro
 	} else {
 		probe.resetsErr = "The provider did not report reset credits."
 	}
-	if plan := usageMetadataString(auth, "subscription_type"); plan != "" {
-		probe.plan = plan
-	}
 	return nil
 }
 
@@ -862,11 +943,12 @@ func parseClaudeUsageWindows(root ojson.Result) []usageWindow {
 		minutes   int64
 	}{{"five_hour", windowFiveHour, 300}, {"seven_day", windowWeekly, 7 * 24 * 60}} {
 		window := root.Get(spec.key)
-		if !window.IsObject() || window.Get("utilization").Type != ojson.Number {
+		utilization := window.Get("utilization")
+		if !window.IsObject() || utilization.Type != ojson.Number || utilization.Float() < 0 || utilization.Float() > 100 {
 			continue
 		}
 		windows = append(windows, newUsageWindow(spec.kind, usageWindowLabel(spec.kind, 0),
-			window.Get("utilization").Float(), parseFlexibleTime(window.Get("resets_at")), spec.minutes))
+			utilization.Float(), parseFlexibleTime(window.Get("resets_at")), spec.minutes))
 	}
 	root.Get("limits").ForEach(func(_, limit ojson.Result) bool {
 		name := strings.TrimSpace(limit.Get("scope.model.display_name").String())

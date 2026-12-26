@@ -3,7 +3,6 @@ package management
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -108,7 +108,7 @@ func postUsageReset(t *testing.T, h *Handler, body string) *httptest.ResponseRec
 
 func claudeTestAuth(id, email string) *coreauth.Auth {
 	return &coreauth.Auth{ID: id, Provider: "claude", Metadata: map[string]any{
-		"type": "claude", "email": email, "access_token": "tok-" + id, "organization_uuid": "org-" + id,
+		"organization_type": "claude_pro", "type": "claude", "email": email, "access_token": "tok-" + id, "organization_uuid": "org-" + id,
 	}}
 }
 
@@ -165,7 +165,7 @@ func TestGetUsageLimitsCombinesProbedAccounts(t *testing.T) {
 		t.Fatalf("claude combined windows = %d, want 2", len(claude.Windows))
 	}
 	five := claude.Windows[0]
-	if five.Kind != windowFiveHour || five.UsedPercent != 130 || five.CapacityPercent != 200 || five.NextResetAt == nil || !five.NextResetAt.Equal(fiveHourReset) {
+	if five.Kind != windowFiveHour || five.UsedPercent == nil || *five.UsedPercent != 130 || five.CapacityPercent == nil || *five.CapacityPercent != 200 || five.NextResetAt == nil || !five.NextResetAt.Equal(fiveHourReset) {
 		t.Fatalf("unexpected combined 5h window: %+v", five)
 	}
 	account := claude.Accounts[0]
@@ -931,5 +931,78 @@ func TestGetUsageLimitsRateLimitBackoff(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestClaudePoolCapacity(t *testing.T) {
+	pro := claudeTestAuth("a", "a@example.com")
+	max := claudeTestAuth("b", "b@example.com")
+	max.Metadata["organization_type"] = "claude_max"
+	max.Metadata["rate_limit_tier"] = "default_claude_max_5x"
+	unknown := claudeTestAuth("c", "c@example.com")
+	unknown.Metadata["organization_type"] = "claude_max"
+	disabled := max.Clone()
+	disabled.ID = "disabled"
+	disabled.Disabled = true
+	disabled.Quota.Signals = map[string]string{"Anthropic-Ratelimit-Unified-5h-Utilization": "0.8"}
+	h, calls := newUsageTestHandler(t, []*coreauth.Auth{pro, max, unknown, disabled}, func(req *http.Request, _ []byte) *http.Response {
+		if req.Header.Get("Authorization") == "Bearer tok-b" {
+			return usageJSONResponse(200, `{"five_hour":{"utilization":20},"seven_day":{"utilization":60}}`)
+		}
+		return usageJSONResponse(200, `{"five_hour":{"utilization":80},"seven_day":{"utilization":null}}`)
+	})
+	p := getUsageLimits(t, h).Providers[0]
+	if len(*calls) != 3 || len(p.Windows) != 2 {
+		t.Fatalf("calls=%d, windows=%v", len(*calls), p.Windows)
+	}
+	for i, w := range p.Windows {
+		if w.ReportingAccounts != 2-i || w.UsedPercent == nil || *w.UsedPercent != []float64{180, 300}[i] || w.CapacityPercent == nil || *w.CapacityPercent != []float64{600, 500}[i] {
+			t.Fatalf("unexpected pool: %+v", w)
+		}
+	}
+	for _, a := range p.Accounts {
+		if !a.Disabled && a.Label == "b@example.com" && (a.Plan != "Max 5x" || a.Windows[0].UsedPercent != 20 || a.Windows[1].UsedPercent != 60) {
+			t.Fatalf("changed usage: %+v", a)
+		}
+	}
+	w := combineUsageWindows("claude", []usageAccount{{Windows: []usageWindow{{Kind: windowWeekly, UsedPercent: 12}}}}, time.Now())[0]
+	if w.CapacityPercent != nil || w.UsedPercent != nil || w.ReportingAccounts != 0 {
+		t.Fatal("unknown pool must have null totals")
+	}
+}
+
+func TestClaudeGrantChangeWithCachedUsage(t *testing.T) {
+	a := claudeTestAuth("a", "a@example.com")
+	a.Metadata["account_uuid"] = "user"
+	a.EnsureIndex()
+	h, calls := newUsageTestHandler(t, nil, func(req *http.Request, _ []byte) *http.Response {
+		if req.URL.Path == "/api/oauth/profile" {
+			return usageJSONResponse(200, `{"account":{"uuid":"user"},"organization":{"uuid":"org-a","organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"}}`)
+		}
+		return usageJSONResponse(200, `{"five_hour":{"utilization":27}}`)
+	})
+	now := time.Now()
+	check := func(plan string, five, weekly int) {
+		t.Helper()
+		got := h.usageAccountFor(context.Background(), a, now, false)
+		if got.Plan != plan || got.ProUnits[windowFiveHour] != five || got.ProUnits[windowWeekly] != weekly || got.Windows[0].UsedPercent != 27 {
+			t.Fatalf("want %s, got %+v", plan, got)
+		}
+	}
+	check("Max 5x", 5, 5)
+	now = now.Add(usageLimitsTTL + time.Minute)
+	check("Max 5x", 5, 5)
+	now = time.Now()
+	a.Metadata["organization_type"] = "claude_max"
+	a.Metadata["rate_limit_tier"] = "default_claude_max_20x"
+	check("Max 20x", 20, 20)
+	a.Metadata["organization_type"] = "claude_ultra"
+	delete(a.Metadata, "rate_limit_tier")
+	check("Ultra", 0, 10)
+	a.Metadata["organization_type"] = "claude_pro"
+	a.Metadata["last_refresh"] = "new grant"
+	check("Pro", 1, 1)
+	if len(*calls) != 3 {
+		t.Fatalf("got %d requests, want two usage reads and one profile", len(*calls))
 	}
 }

@@ -421,3 +421,31 @@ test("without Web Locks, reset options stay readable but spending and pending wr
     await h.click("reset-dismiss")
     assert.equal(h.storage.get("cpa-usage-pending-claims"), pending)
 })
+
+test('Claude gauges weight capacity, reserves and usage while account bars stay relative', () => {
+    const ctx = vm.createContext({
+        round: (x, n) => Number(x.toFixed(n)), esc: String, state: {},
+        fmtPct: (x) => x + "%", pctParts: (x) => x + "%",
+    })
+    vm.runInContext(section("const winKey =", "function accountHtml"), ctx)
+    for (const kind of ["five_hour", "weekly"]) {
+        const window = { kind, label: kind }
+        const row = (units, used_percent, disabled = false) => ({ a: {
+            label: "Account", disabled, pro_units: { [kind]: units },
+            windows: [{ ...window, used_percent }],
+        } })
+        const max = row(5, 20)
+        const rows = [row(1, 80), max, row(5, 0, true), row(undefined, 20), row(5, null)]
+        const gauge = () => ctx.gaugeHtml({ provider: "claude" }, window, rows)
+        assert.match(gauge(), /70% (usable|left) of pool/)
+        assert.match(gauge(), /1.8 used · 4.2 left<br>of 6 Pro units/)
+        assert.match(gauge(), /2 of 4 included/)
+        max.a[kind === "weekly" ? "quota_weekly_remaining_percent" : "quota_5h_remaining_percent"] = 12
+        assert.match(gauge(), /60% usable of pool, plus 10% kept in reserve/)
+        const cell = ctx.cellHtml(max.a, max.a.windows[0], true)
+        assert.match(cell, /20% used · 5× Pro limit/)
+        assert.match(cell, /aria-valuenow="80"/)
+        rows.splice(0, 2)
+        assert.match(gauge(), /No known capacity and usage/)
+    }
+})

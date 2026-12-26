@@ -445,6 +445,20 @@ legacy `quota_limit_percent`, and `limit_reached`. A threshold-blocked account
 has status `quota_limit` when it has no other status condition. `/usage.html`
 displays these fields alongside enabled/disabled state and upstream quota windows.
 
+Claude account windows report `used_percent` against that account’s own limit.
+The optional `pro_units` map gives the Pro-equivalent capacity for `five_hour`
+and `weekly`. Pro contributes one unit, Max 5x contributes five, and an explicit
+legacy Max 20x tier contributes twenty. [Ultra](https://support.claude.com/en/articles/17728952)
+contributes ten weekly units. Its five-hour limit has no published fixed equivalent.
+The first successful usage probe checks the saved account and organization against
+the OAuth profile. Later OAuth refreshes supersede that in-memory result.
+
+Claude combined `used_percent` and `capacity_percent` are measured against one
+Pro quota. For example, 20% usage on Max 5x contributes 100 used out of 500.
+Only enabled accounts with both a known capacity and a reading for that window
+count toward `reporting_accounts` and both totals. If none qualify, totals are
+null. Routing reserves and cooldowns reduce the dashboard’s usable share only.
+
 The dashboard uses `GET /observability/usage/stream` with the management key in
 the `Authorization: Bearer ...` header. Each `snapshot` SSE event contains
 `limits` and `history` objects matching the corresponding GET responses. A
