@@ -1249,10 +1249,8 @@ function gaugeHtml(p, w, rows) {
     }
     const anyReserve = slots.some((s) => s.reserve > 0)
     const tone = usable <= 0 ? "full" : usable / cap < 0.15 ? "hot" : ""
-    const value = claude ? usable * 100 / cap : usable
-    const reserved = claude ? held * 100 / cap : held
-    const capacity = claude ? `<div class="g-note">${round(used / 100, 2)} used · ${round((cap - used) / 100, 2)} left<br>of ${cap / 100} Pro units</div>` : ""
-    const capText = `${anyReserve || w.kind === "five_hour" ? "usable" : "left"}${claude ? " of pool" : n > 1 ? ` of ${fmtPct(cap)}` : ""}`
+    const capacity = claude ? `<div class="g-note" title="100% equals one Claude Pro quota for this window">${esc(fmtPct(used))} used · ${esc(fmtPct(cap - used))} left<br>Pro-equivalent capacity</div>` : ""
+    const capText = `${anyReserve || w.kind === "five_hour" ? "usable" : "left"}${claude ? ` of ${fmtPct(cap)} Pro` : n > 1 ? ` of ${fmtPct(cap)}` : ""}`
     const reset = w.next_reset_at
     const note = slots.length < enabled.length ? `${slots.length} of ${enabled.length} included` : ""
     const availability = enabled.map(({ a }) => ({ a, ...routingAvailability(a) }))
@@ -1262,11 +1260,11 @@ function gaugeHtml(p, w, rows) {
     const coolLine = (c) => `<div class="g-cool"><span class="chip chip-warn" title="${esc(c.a.label)} is expected to be usable again ${esc(absTime(c.until))}">Usable <span data-rel="${esc(c.until)}">${esc(relTime(c.until))}</span></span></div>`
     // The cooldown replaces the reset line when both end together.
     const merged = reset && cool.length && Date.parse(cool[0].until) === Date.parse(reset)
-    const aria = `${p.label} ${w.label}: ${fmtPct(value)} ${capText}${held > 0 ? `, plus ${fmtPct(reserved)} kept in reserve` : ""}${reset ? `, next reset ${relTime(reset)}` : ""}${cool.length ? `, expected to be usable ${relTime(cool[0].until)}` : ""}`
+    const aria = `${p.label} ${w.label}: ${fmtPct(usable)} ${capText}${held > 0 ? `, plus ${fmtPct(held)} kept in reserve` : ""}${reset ? `, next reset ${relTime(reset)}` : ""}${cool.length ? `, expected to be usable ${relTime(cool[0].until)}` : ""}`
     return `<div class="gauge" data-key="g-${esc(winKey(w))}">
         <div class="g-dial">
             <svg viewBox="0 0 120 106" role="img" aria-label="${esc(aria)}">${arcs}${marks}</svg>
-            <div class="g-center" aria-hidden="true"><div class="g-val ${tone}">${pctParts(value)}</div><div class="g-cap">${esc(capText)}</div>${reserved >= 0.5 ? `<div class="g-held">+${esc(fmtPct(reserved))} reserved</div>` : ""}</div>
+            <div class="g-center" aria-hidden="true"><div class="g-val ${tone}">${pctParts(usable)}</div><div class="g-cap">${esc(capText)}</div>${held >= 0.5 ? `<div class="g-held">+${esc(fmtPct(held))} reserved</div>` : ""}</div>
             <div class="g-label" aria-hidden="true" title="${esc(w.label)}">${esc(w.label)}</div>
         </div>
         <div class="g-reset">${capacity}${reset ? `${merged ? coolLine(cool[0]) : `<div class="g-rel" data-rel="${esc(reset)}">${esc(relTime(reset))}</div>`}<div class="g-abs"><span class="long">${esc(absTime(reset))}</span><span class="short">${esc(absShort(reset))}</span></div>${cool.slice(merged ? 1 : 0).map(coolLine).join("")}` : `<div class="g-abs">no reset time</div>${cool.map(coolLine).join("")}`}${note ? `<div class="g-note">${esc(note)}</div>` : ""}</div>
@@ -1283,7 +1281,7 @@ function paceAt(w, now = Date.now()) {
 
 function cellHtml(a, w, claude = false) {
     const units = a.pro_units?.[w.kind]
-    const usage = claude && w.kind !== "other" ? `<div class="cell-reset">${esc(fmtPct(w.used_percent))} used · ${units ? `${units}× Pro limit` : "capacity unknown"}</div>` : ""
+    const usage = claude && w.kind !== "other" ? `<div class="cell-reset">${esc(fmtPct(w.used_percent))} used · ${units ? `${esc(fmtPct(units * 100))} Pro limit` : "capacity unknown"}</div>` : ""
     const left = leftOf(w)
     const reserve = reserveOf(a, w)
     const usable = left - reserve

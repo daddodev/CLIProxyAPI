@@ -437,13 +437,13 @@ test('Claude gauges weight capacity, reserves and usage while account bars stay 
         const max = row(5, 20)
         const rows = [row(1, 80), max, row(5, 0, true), row(undefined, 20), row(5, null)]
         const gauge = () => ctx.gaugeHtml({ provider: "claude" }, window, rows)
-        assert.match(gauge(), /70% (usable|left) of pool/)
-        assert.match(gauge(), /1.8 used · 4.2 left<br>of 6 Pro units/)
+        assert.match(gauge(), /420% (usable|left) of 600% Pro/)
+        assert.match(gauge(), /180% used · 420% left<br>Pro-equivalent capacity/)
         assert.match(gauge(), /2 of 4 included/)
         max.a[kind === "weekly" ? "quota_weekly_remaining_percent" : "quota_5h_remaining_percent"] = 12
-        assert.match(gauge(), /60% usable of pool, plus 10% kept in reserve/)
+        assert.match(gauge(), /360% usable of 600% Pro, plus 60% kept in reserve/)
         const cell = ctx.cellHtml(max.a, max.a.windows[0], true)
-        assert.match(cell, /20% used · 5× Pro limit/)
+        assert.match(cell, /20% used · 500% Pro limit/)
         assert.match(cell, /aria-valuenow="80"/)
         rows.splice(0, 2)
         assert.match(gauge(), /No known capacity and usage/)

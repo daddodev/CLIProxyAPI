@@ -455,6 +455,8 @@ the OAuth profile. Later OAuth refreshes supersede that in-memory result.
 
 Claude combined `used_percent` and `capacity_percent` are measured against one
 Pro quota. For example, 20% usage on Max 5x contributes 100 used out of 500.
+The dashboard displays these Pro-equivalent percentages, so a Max 5x account
+contributes 500% capacity while its own utilization stays between 0% and 100%.
 Only enabled accounts with both a known capacity and a reading for that window
 count toward `reporting_accounts` and both totals. If none qualify, totals are
 null. Routing reserves and cooldowns reduce the dashboard’s usable share only.
