@@ -229,3 +229,31 @@ func TestQuotaRemainingLimitReleasesAffinityAndSelectsFallback(t *testing.T) {
 		t.Fatalf("selected=%v err=%v", selected, err)
 	}
 }
+
+func TestQuotaLimitClaudeWithoutFiveHourWindow(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	reset := now.Add(24 * time.Hour)
+	a := &Auth{ID: "ultra", Provider: "claude", Metadata: map[string]any{
+		QuotaFiveHourRemainingPercentKey: 100.0, QuotaWeeklyRemainingPercentKey: 20.0,
+	}}
+	observe := func(at time.Time, values map[string]string) {
+		h := make(http.Header)
+		for suffix, value := range values {
+			h.Set("Anthropic-Ratelimit-Unified-"+suffix, value)
+		}
+		a.Quota.ObserveResponseHeadersForProvider("claude", h, at)
+	}
+	// The five-hour reading of the old plan blocks until a newer observation.
+	observe(now.Add(-time.Minute), map[string]string{"5h-Utilization": "0.9", "5h-Reset": strconv.FormatInt(reset.Unix(), 10), "7d-Utilization": "0.5"})
+	if blocked, _, _ := isAuthBlockedForModel(a, "model", now); !blocked {
+		t.Fatal("five-hour reserve ignored")
+	}
+	observe(now, map[string]string{"7d-Utilization": "0.79", "7d-Reset": strconv.FormatInt(reset.Unix(), 10)})
+	if blocked, _, _ := isAuthBlockedForModel(a, "model", now); blocked {
+		t.Fatal("a missing five-hour window must not block, even with a full reserve")
+	}
+	observe(now, map[string]string{"7d-Utilization": "0.8", "7d-Reset": strconv.FormatInt(reset.Unix(), 10)})
+	if blocked, _, until := isAuthBlockedForModel(a, "model", now); !blocked || !until.Equal(reset) {
+		t.Fatalf("weekly reserve: blocked=%v until=%v", blocked, until)
+	}
+}

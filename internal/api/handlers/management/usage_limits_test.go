@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -995,7 +997,7 @@ func TestClaudeGrantChangeWithCachedUsage(t *testing.T) {
 	now = time.Now()
 	a.Metadata["organization_type"] = "claude_max"
 	a.Metadata["rate_limit_tier"] = "default_claude_max_20x"
-	check("Max 20x", 20, 20)
+	check("Ultra", 0, 10)
 	a.Metadata["organization_type"] = "claude_ultra"
 	delete(a.Metadata, "rate_limit_tier")
 	check("Ultra", 0, 10)
@@ -1005,4 +1007,153 @@ func TestClaudeGrantChangeWithCachedUsage(t *testing.T) {
 	if len(*calls) != 3 {
 		t.Fatalf("got %d requests, want two usage reads and one profile", len(*calls))
 	}
+}
+
+const ultraProfileFields = `"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x"`
+
+func TestClaudeUltraFiveHourLimit(t *testing.T) {
+	const weekly = `"seven_day":{"utilization":10}`
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		noLimit    bool
+		fiveHour   float64
+	}{
+		{name: "verified", body: `{"five_hour":null,` + weekly + `,"limits":[{"kind":"weekly_scoped","percent":5,"scope":{"model":{"display_name":"Fable"}}}]}`, status: 200, noLimit: true, fiveHour: -1},
+		{name: "omitted window", body: `{` + weekly + `}`, status: 200, noLimit: true, fiveHour: -1},
+		{name: "unverified", body: `{"five_hour":{"utilization":30},` + weekly + `}`, status: 200, fiveHour: 30},
+		{name: "session listed without a window", body: `{"five_hour":null,` + weekly + `,"limits":[{"kind":"session","percent":5}]}`, status: 200, fiveHour: -1},
+		{name: "malformed window", body: `{"five_hour":{"utilization":null},` + weekly + `}`, status: 200, fiveHour: -1},
+		{name: "empty answer", body: `{}`, status: 200, fiveHour: -1},
+		{name: "failed read", body: `{}`, status: 500, fiveHour: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ultra := claudeTestAuth("a", "a@example.com")
+			ultra.Metadata["organization_type"] = "claude_max"
+			ultra.Metadata["rate_limit_tier"] = "default_claude_max_20x"
+			h, _ := newUsageTestHandler(t, []*coreauth.Auth{ultra}, func(*http.Request, []byte) *http.Response {
+				return usageJSONResponse(tc.status, tc.body)
+			})
+			p := getUsageLimits(t, h).Providers[0]
+			account := p.Accounts[0]
+			if account.Plan != "Ultra" || account.ProUnits[windowWeekly] != 10 || account.ProUnits[windowFiveHour] != 0 {
+				t.Fatalf("plan = %q, units = %v", account.Plan, account.ProUnits)
+			}
+			if got := slices.Contains(account.UnlimitedWindows, windowFiveHour); got != tc.noLimit {
+				t.Fatalf("unlimited five-hour = %v, want %v", got, tc.noLimit)
+			}
+			five := -1.0
+			for _, w := range account.Windows {
+				if w.Kind == windowFiveHour {
+					five = w.UsedPercent
+				}
+			}
+			if five != tc.fiveHour {
+				t.Fatalf("five-hour usage = %v, want %v", five, tc.fiveHour)
+			}
+			for _, w := range p.Windows {
+				if w.Kind == windowFiveHour && (w.CapacityPercent != nil || w.ReportingAccounts != 0) {
+					t.Fatalf("Ultra must not add five-hour capacity: %+v", w)
+				}
+			}
+			if tc.noLimit && (len(p.Windows) != 2 || p.Windows[0].Kind != windowFiveHour) {
+				t.Fatalf("the five-hour window must stay listed: %+v", p.Windows)
+			}
+		})
+	}
+}
+
+func TestClaudeUltraNoFiveHourLimitFollowsNewestObservation(t *testing.T) {
+	now := time.Now()
+	status := 200
+	h, _ := newUsageTestHandler(t, nil, func(*http.Request, []byte) *http.Response {
+		return usageJSONResponse(status, `{"five_hour":null,"seven_day":{"utilization":10}}`)
+	})
+	a := claudeTestAuth("a", "a@example.com")
+	a.Metadata["organization_type"] = "claude_ultra"
+	a.EnsureIndex()
+	// Reserve and full window seen before the upgrade.
+	a.Metadata[coreauth.QuotaFiveHourRemainingPercentKey] = 20.0
+	a.Quota.ObservedAt = now.Add(-time.Minute)
+	a.Quota.Signals = map[string]string{
+		"Anthropic-Ratelimit-Unified-5h-Utilization": "1",
+		"Anthropic-Ratelimit-Unified-5h-Reset":       now.Add(time.Hour).Format(time.RFC3339),
+	}
+	got := h.usageAccountFor(context.Background(), a, now, false)
+	if len(got.Windows) != 1 || !slices.Contains(got.UnlimitedWindows, windowFiveHour) || got.LimitReached {
+		t.Fatalf("older headers must not restore the five-hour window: %+v", got)
+	}
+	a.Quota.ObservedAt = time.Now().Add(time.Second)
+	got = h.usageAccountFor(context.Background(), a, now, false)
+	if len(got.UnlimitedWindows) != 0 || !got.LimitReached {
+		t.Fatalf("newer headers must win: %+v", got)
+	}
+	a.Quota = coreauth.QuotaState{}
+	status = 500
+	got = h.usageAccountFor(context.Background(), a, now.Add(usageLimitsTTL+time.Minute), false)
+	if len(got.UnlimitedWindows) != 0 || got.Error == "" {
+		t.Fatalf("a failed read must not claim a missing limit: %+v", got)
+	}
+}
+
+func TestClaudeMixedPoolWithUltra(t *testing.T) {
+	ultra := claudeTestAuth("b", "b@example.com")
+	ultra.Metadata["organization_type"] = "claude_max"
+	ultra.Metadata["rate_limit_tier"] = "default_claude_max_20x"
+	h, _ := newUsageTestHandler(t, []*coreauth.Auth{claudeTestAuth("a", "a@example.com"), ultra}, func(req *http.Request, _ []byte) *http.Response {
+		if req.Header.Get("Authorization") == "Bearer tok-b" {
+			return usageJSONResponse(200, `{"five_hour":null,"seven_day":{"utilization":20}}`)
+		}
+		return usageJSONResponse(200, `{"five_hour":{"utilization":56},"seven_day":{"utilization":30}}`)
+	})
+	windows := getUsageLimits(t, h).Providers[0].Windows
+	for i, want := range []struct {
+		used, capacity float64
+		accounts       int
+	}{{56, 100, 1}, {230, 1100, 2}} {
+		w := windows[i]
+		if *w.UsedPercent != want.used || *w.CapacityPercent != want.capacity || w.ReportingAccounts != want.accounts {
+			t.Fatalf("%s = %v of %v from %d accounts, want %+v", w.Kind, *w.UsedPercent, *w.CapacityPercent, w.ReportingAccounts, want)
+		}
+	}
+}
+
+func TestClaudePlanChangeWithoutOAuthRefresh(t *testing.T) {
+	a := claudeTestAuth("a", "a@example.com")
+	a.Metadata["account_uuid"] = "user"
+	a.Metadata["organization_type"] = "claude_max"
+	a.Metadata["rate_limit_tier"] = "default_claude_max_5x"
+	a.EnsureIndex()
+	profiles, profileStatus, fields := 0, 200, `"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"`
+	h, _ := newUsageTestHandler(t, nil, func(req *http.Request, _ []byte) *http.Response {
+		if req.URL.String() == claudeauth.ProfileURL {
+			profiles++
+			return usageJSONResponse(profileStatus, `{"account":{"uuid":"user"},"organization":{"uuid":"org-a",`+fields+`}}`)
+		}
+		return usageJSONResponse(200, `{"five_hour":null,"seven_day":{"utilization":27}}`)
+	})
+	// Expire the cached read, and optionally the profile check, without waiting.
+	read := func(profileAge time.Duration, plan string, wantProfiles int) {
+		t.Helper()
+		if entry := h.usageLimits.entries[a.Index]; entry != nil {
+			entry.at = entry.at.Add(-usageLimitsTTL)
+			entry.profileAt = time.Now().Add(-profileAge)
+		}
+		got := h.usageAccountFor(context.Background(), a, time.Now(), false)
+		if got.Plan != plan || profiles != wantProfiles {
+			t.Fatalf("plan = %q after %d profile reads, want %q after %d", got.Plan, profiles, plan, wantProfiles)
+		}
+	}
+	read(0, "Max 5x", 1)
+	fields = ultraProfileFields
+	read(claudeProfileTTL-time.Minute, "Max 5x", 1)
+	read(claudeProfileTTL, "Ultra", 2)
+	// A failed check keeps the last live plan and waits for the next one.
+	profileStatus = 500
+	read(claudeProfileTTL, "Ultra", 3)
+	read(time.Minute, "Ultra", 3)
+	// A refreshed grant is checked again on the next usage read.
+	profileStatus = 200
+	a.Metadata["last_refresh"] = "new grant"
+	read(time.Minute, "Ultra", 4)
 }

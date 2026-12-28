@@ -447,11 +447,21 @@ displays these fields alongside enabled/disabled state and upstream quota window
 
 Claude account windows report `used_percent` against that account’s own limit.
 The optional `pro_units` map gives the Pro-equivalent capacity for `five_hour`
-and `weekly`. Pro contributes one unit, Max 5x contributes five, and an explicit
-legacy Max 20x tier contributes twenty. [Ultra](https://support.claude.com/en/articles/17728952)
-contributes ten weekly units. Its five-hour limit has no published fixed equivalent.
-The first successful usage probe checks the saved account and organization against
-the OAuth profile. Later OAuth refreshes supersede that in-memory result.
+and `weekly`. Pro contributes one unit and Max 5x contributes five.
+[Ultra](https://support.claude.com/en/articles/17728952), formerly Max 20x,
+contributes ten weekly units. Both the `claude_ultra` organization type and the
+`default_claude_max_20x` tier mean Ultra. The temporary five-hour limit of
+unverified Ultra accounts has no published Pro equivalent, so it has no unit.
+
+The optional `unlimited_windows` list names account-wide windows the plan does not
+have. It contains `five_hour` when the latest usage read of an Ultra account
+succeeded and reported a weekly window but no five-hour limit. It is absent after a
+failed, missing or incomplete read, so absence means unknown. The provider still
+lists that window in its combined `windows`, with null totals if no account reports it.
+
+The dashboard compares the saved plan with the OAuth profile after a successful
+usage read: the first time, after an OAuth refresh, and at most every 30 minutes
+otherwise. The result is kept in memory and does not change the saved credential.
 
 Claude combined `used_percent` and `capacity_percent` are measured against one
 Pro quota. For example, 20% usage on Max 5x contributes 100 used out of 500.

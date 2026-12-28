@@ -195,6 +195,8 @@ fieldset.seg-ctl { margin: 0; min-width: 0 }
 .g-val small { font-size: 0.5em; font-weight: 500; color: var(--muted); letter-spacing: 0; margin-left: 0.06em }
 .g-val.hot { color: var(--warn) }
 .g-val.full { color: var(--bad) }
+.g-val.free { font-size: clamp(12px, 10.5cqw, 22px) }
+.g-val.long { font-size: clamp(15px, 14.5cqw, 31px) }
 .g-cap { margin-top: 0.35em; font: clamp(10px, 7.4cqw, 12.5px) var(--mono); color: var(--muted) }
 .g-held { margin-top: 0.15em; font: clamp(9.5px, 6.6cqw, 11px) var(--mono); color: var(--faint) }
 .g-label { position: absolute; left: 0; right: 0; bottom: 3%; font: 650 clamp(9.5px, 6.6cqw, 11px) var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--pc); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 22% }
@@ -202,6 +204,9 @@ fieldset.seg-ctl { margin: 0; min-width: 0 }
 .g-rel { font-size: 13px; font-weight: 620; font-variant-numeric: tabular-nums; letter-spacing: -0.01em }
 .g-abs { font-size: 12px; color: var(--muted) }
 .g-abs .short { display: none }
+@container (max-width: 180px) {
+    .g-cap { max-width: 65%; line-height: 1.15 }
+}
 @container (max-width: 150px) {
     .g-abs .long { display: none }
     .g-abs .short { display: inline }
@@ -1142,6 +1147,8 @@ function patch(el, html) {
 
 const winKey = (w) => (w.kind === "other" ? `other:${w.label}` : w.kind)
 const acctWin = (a, w) => (a.windows || []).find((x) => winKey(x) === winKey(w))
+// Set only by a current usage read; a missing reading is not a missing limit.
+const isUnlimited = (a, w) => (a.unlimited_windows || []).includes(w.kind)
 const clampPct = (n) => Math.max(0, Math.min(100, Number(n) || 0))
 const leftOf = (w) => clampPct(100 - (Number(w.used_percent) || 0))
 // Reserves exist only for the 5h and weekly windows; other windows follow upstream limits.
@@ -1205,7 +1212,17 @@ function gaugeHtml(p, w, rows) {
             // routing cannot use because another window or cooldown blocks it.
             return { ...s, left: w.kind === "five_hour" && availability.blocked ? Math.min(left, reserve) : left, reserve, availability }
         })
-    if (!slots.length) return `<div class="gauge"><b>${esc(w.label)}</b><div class="g-note">No known capacity and usage</div></div>`
+    const free = enabled.filter((r) => isUnlimited(r.a, w)).map(({ a }) => ({ a, ...routingAvailability(a) }))
+    const open = free.filter((a) => !a.blocked).length
+    const freeNote = [
+        open ? `${open} available, no ${w.label} limit` : "",
+        free.length > open ? `${free.length - open} blocked, no ${w.label} limit` : "",
+    ].filter(Boolean).map((text) => `<div class="g-note">${esc(text)}</div>`).join("")
+    if (!slots.length) {
+        const until = open ? "" : free.map((a) => a.until).filter(Boolean).sort((x, y) => Date.parse(x) - Date.parse(y))[0]
+        const missing = enabled.length - free.length
+        return `<div class="gauge" data-key="g-${esc(winKey(w))}"><b>${esc(w.label)}</b>${freeNote}${until ? `<div class="g-note">Usable <span data-rel="${esc(until)}">${esc(relTime(until))}</span></div>` : ""}${!free.length ? `<div class="g-note">No known capacity and usage</div>` : missing ? `<div class="g-note">${missing} without data</div>` : ""}</div>`
+    }
     const n = slots.length
     const cap = slots.reduce((sum, s) => sum + 100 * s.units, 0)
     const used = slots.reduce((sum, s) => sum + s.w.used_percent * s.units, 0)
@@ -1252,7 +1269,7 @@ function gaugeHtml(p, w, rows) {
     const capacity = claude ? `<div class="g-note" title="100% equals one Claude Pro quota for this window">${esc(fmtPct(used))} used · ${esc(fmtPct(cap - used))} left<br>Pro-equivalent capacity</div>` : ""
     const capText = `${anyReserve || w.kind === "five_hour" ? "usable" : "left"}${claude ? ` of ${fmtPct(cap)} Pro` : n > 1 ? ` of ${fmtPct(cap)}` : ""}`
     const reset = w.next_reset_at
-    const note = slots.length < enabled.length ? `${slots.length} of ${enabled.length} included` : ""
+    const note = slots.length + free.length < enabled.length ? `${slots.length} of ${enabled.length} included` : ""
     const availability = enabled.map(({ a }) => ({ a, ...routingAvailability(a) }))
     const exhausted = slots.length > 0 && usable <= 0 && availability.every((a) => a.blocked)
     const cool = exhausted ? availability.filter((a) => a.until)
@@ -1260,14 +1277,14 @@ function gaugeHtml(p, w, rows) {
     const coolLine = (c) => `<div class="g-cool"><span class="chip chip-warn" title="${esc(c.a.label)} is expected to be usable again ${esc(absTime(c.until))}">Usable <span data-rel="${esc(c.until)}">${esc(relTime(c.until))}</span></span></div>`
     // The cooldown replaces the reset line when both end together.
     const merged = reset && cool.length && Date.parse(cool[0].until) === Date.parse(reset)
-    const aria = `${p.label} ${w.label}: ${fmtPct(usable)} ${capText}${held > 0 ? `, plus ${fmtPct(held)} kept in reserve` : ""}${reset ? `, next reset ${relTime(reset)}` : ""}${cool.length ? `, expected to be usable ${relTime(cool[0].until)}` : ""}`
+    const aria = `${p.label} ${w.label}: ${open ? `${open} available with no ${w.label} limit, other accounts ` : ""}${fmtPct(usable)} ${capText}${held > 0 ? `, plus ${fmtPct(held)} kept in reserve` : ""}${reset ? `, next reset ${relTime(reset)}` : ""}${cool.length ? `, expected to be usable ${relTime(cool[0].until)}` : ""}`
     return `<div class="gauge" data-key="g-${esc(winKey(w))}">
         <div class="g-dial">
             <svg viewBox="0 0 120 106" role="img" aria-label="${esc(aria)}">${arcs}${marks}</svg>
-            <div class="g-center" aria-hidden="true"><div class="g-val ${tone}">${pctParts(usable)}</div><div class="g-cap">${esc(capText)}</div>${held >= 0.5 ? `<div class="g-held">+${esc(fmtPct(held))} reserved</div>` : ""}</div>
+            <div class="g-center" aria-hidden="true">${open ? `<div class="g-val free">No limit</div><div class="g-cap">${esc(`${fmtPct(usable)} of ${fmtPct(cap)}${claude ? " Pro" : ""}`)}</div>` : `<div class="g-val ${tone}${usable >= 1000 ? " long" : ""}">${pctParts(usable)}</div><div class="g-cap">${esc(capText)}</div>`}${held >= 0.5 ? `<div class="g-held">+${esc(fmtPct(held))} reserved</div>` : ""}</div>
             <div class="g-label" aria-hidden="true" title="${esc(w.label)}">${esc(w.label)}</div>
         </div>
-        <div class="g-reset">${capacity}${reset ? `${merged ? coolLine(cool[0]) : `<div class="g-rel" data-rel="${esc(reset)}">${esc(relTime(reset))}</div>`}<div class="g-abs"><span class="long">${esc(absTime(reset))}</span><span class="short">${esc(absShort(reset))}</span></div>${cool.slice(merged ? 1 : 0).map(coolLine).join("")}` : `<div class="g-abs">no reset time</div>${cool.map(coolLine).join("")}`}${note ? `<div class="g-note">${esc(note)}</div>` : ""}</div>
+        <div class="g-reset">${capacity}${reset ? `${merged ? coolLine(cool[0]) : `<div class="g-rel" data-rel="${esc(reset)}">${esc(relTime(reset))}</div>`}<div class="g-abs"><span class="long">${esc(absTime(reset))}</span><span class="short">${esc(absShort(reset))}</span></div>${cool.slice(merged ? 1 : 0).map(coolLine).join("")}` : `<div class="g-abs">no reset time</div>${cool.map(coolLine).join("")}`}${freeNote}${note ? `<div class="g-note">${esc(note)}</div>` : ""}</div>
     </div>`
 }
 
@@ -1313,7 +1330,7 @@ function accountHtml(row, wins, single, cols, sharedError, ctx = {}) {
     // Claude rows retain account-relative percentages even for a single account.
     const cells = single ? [] : wins.map((w) => {
         const aw = acctWin(a, w)
-        return Number.isFinite(aw?.used_percent) ? cellHtml(a, aw, ctx.provider === "claude") : `<div class="cell is-empty" data-key="w-${esc(winKey(w))}"><div class="cell-top"><span class="cell-v">No data</span></div></div>`
+        return Number.isFinite(aw?.used_percent) ? cellHtml(a, aw, ctx.provider === "claude") : `<div class="cell is-empty" data-key="w-${esc(winKey(w))}"><div class="cell-top"><span class="cell-v">${isUnlimited(a, w) ? `No ${esc(w.label)} limit` : "No data"}</span></div></div>`
     })
     for (const w of a.windows || []) if (!wins.some((x) => winKey(x) === winKey(w))) cells.push(cellHtml(a, w))
     let note = ""
@@ -2848,7 +2865,7 @@ function demoInit() {
         routing: "fill-first",
         providers: [
             { provider: "claude", label: "Claude", accounts: [
-                acct("cl-7f3a", "personal@example.com", "Max 20x", "ok", "probe", 8000, "", [["five_hour", "5h", 82, 2 * HOUR + 34 * MIN, 300], ["weekly", "Weekly", 58, 4 * DAY + 7 * HOUR, 10080], ["other", "Weekly · Opus", 71, 4 * DAY + 7 * HOUR, 10080]], [[1, "cr-a1-session", 6 * DAY + 3 * HOUR, "session", ["five_hour"], "Session reset credit"], [1, "cr-a1-weekly", 2 * DAY, "weekly", ["seven_day"], "Weekly reset credit"]], 0, { priority: 1, r5: 20, rw: 20 }),
+                acct("cl-7f3a", "personal@example.com", "Ultra", "ok", "probe", 8000, "", [["weekly", "Weekly", 58, 4 * DAY + 7 * HOUR, 10080], ["other", "Weekly · Opus", 71, 4 * DAY + 7 * HOUR, 10080]], [[1, "cr-a1-weekly", 2 * DAY, "weekly", ["seven_day"], "Weekly reset credit"]], 0, { priority: 1, r5: 20, rw: 20 }),
                 acct("cl-91c0", "work@example.it", "Max 5x", "cooldown", "headers", 3 * MIN, "", [["five_hour", "5h", 100, 41 * MIN, 300], ["weekly", "Weekly", 72, 2 * DAY + 3 * HOUR, 10080]], [[2, "cr-a2", 2 * DAY + 5 * HOUR, "full", ["five_hour", "seven_day"]]], 41 * MIN, { priority: 2 }),
                 acct("cl-e4a9", "old@example.org", "", "error", "headers", 3 * HOUR + 12 * MIN, "The provider rejected the account token; sign in again.", [["five_hour", "5h", 100, 3 * HOUR + 20 * MIN, 300], ["weekly", "Weekly", 93, DAY + 4 * HOUR, 10080]], null),
             ] },
@@ -2888,7 +2905,8 @@ function demoLimits() {
                 auth_index: a.auth_index,
                 label: a.label,
                 plan: a.plan,
-                pro_units: a.plan === "Max 5x" ? { five_hour: 5, weekly: 5 } : a.plan === "Max 20x" ? { five_hour: 20, weekly: 20 } : undefined,
+                pro_units: a.plan === "Max 5x" ? { five_hour: 5, weekly: 5 } : a.plan === "Ultra" ? { weekly: 10 } : undefined,
+                unlimited_windows: a.plan === "Ultra" ? ["five_hour"] : undefined,
                 disabled: false,
                 status: reached && status === "ok" ? "quota_limit" : status,
                 cooldown_until: a.cooldownUntil && a.cooldownUntil > now ? iso(a.cooldownUntil) : null,

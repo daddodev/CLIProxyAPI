@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,6 +41,8 @@ const (
 	usageLimitsMaxBackoff   = 30 * time.Minute
 	usageLimitsMinRefresh   = 5 * time.Minute
 	usageLimitsWorkers      = 4
+	// Plan changes are rare, so the profile is read far less often than usage.
+	claudeProfileTTL = 30 * time.Minute
 
 	windowFiveHour = "five_hour"
 	windowWeekly   = "weekly"
@@ -85,6 +88,9 @@ type usageResetOption struct {
 
 type usageAccount struct {
 	ProUnits map[string]int `json:"pro_units,omitempty"`
+	// UnlimitedWindows lists account-wide windows that a current usage read
+	// confirmed this plan does not have. A missing reading is never listed.
+	UnlimitedWindows []string `json:"unlimited_windows,omitempty"`
 
 	Priority                      int           `json:"priority"`
 	QuotaLimitPercent             float64       `json:"quota_limit_percent"`
@@ -129,10 +135,13 @@ type usageProvider struct {
 // usageProbe is one cached upstream read for an account.
 type usageProbe struct {
 	savedProfile, liveProfile claudeUsageProfile
+	profileAt                 time.Time
 
-	at            time.Time
-	plan          string
-	windows       []usageWindow
+	at      time.Time
+	plan    string
+	windows []usageWindow
+	// noFiveHour records that a valid Claude read had no five-hour limit.
+	noFiveHour    bool
 	resets        *usageResets
 	err           string
 	windowsAt     time.Time
@@ -386,6 +395,7 @@ func (h *Handler) usageAccountFor(ctx context.Context, auth *coreauth.Auth, now 
 	}
 
 	windows := usageWindowsFromSignals(auth.Provider, auth.Quota, now)
+	headersAt := auth.Quota.ObservedAt
 	probe, fresh := h.usageLimits.get(auth.Index, now, force)
 	// Headers cannot report reset credits or model-scoped windows. Refresh
 	// those at most once per TTL, shared by all dashboard clients, even during
@@ -448,6 +458,16 @@ func (h *Handler) usageAccountFor(ctx context.Context, auth *coreauth.Auth, now 
 			profile = probe.liveProfile
 		}
 		account.Plan, account.ProUnits = profile.capacity()
+		if account.Plan == claudeUltraPlan && probe != nil && probe.err == "" && probe.noFiveHour {
+			// Headers seen before this read may still describe the old plan.
+			// Newer headers that report the window win over the read.
+			account.Windows = slices.DeleteFunc(account.Windows, func(w usageWindow) bool {
+				return w.Kind == windowFiveHour && !headersAt.After(probe.windowsAt)
+			})
+			if !slices.ContainsFunc(account.Windows, func(w usageWindow) bool { return w.Kind == windowFiveHour }) {
+				account.UnlimitedWindows = []string{windowFiveHour}
+			}
+		}
 	}
 	if len(account.Windows) == 0 && account.Error != "" && account.Status == "ok" {
 		account.Status = "error"
@@ -558,14 +578,23 @@ func savedClaudeProfile(auth *coreauth.Auth) claudeUsageProfile {
 	}
 }
 
-// A persisted grant may predate an upgrade. Check it once on the first
-// successful usage probe. A subsequent OAuth refresh supersedes this snapshot.
+// checkClaudeProfile reads the live plan because a saved grant may predate a
+// plan change. It runs with a successful usage probe, at most once per
+// claudeProfileTTL unless an OAuth refresh replaced the saved profile. A failed
+// check keeps the last live plan and also waits for the TTL.
 func (h *Handler) checkClaudeProfile(ctx context.Context, auth *coreauth.Auth, probe *usageProbe) {
 	saved := savedClaudeProfile(auth)
 	if saved.account == "" || saved.org == "" {
 		return
 	}
-	probe.savedProfile = saved
+	now := time.Now()
+	if probe.savedProfile == saved && now.Before(probe.profileAt.Add(claudeProfileTTL)) {
+		return
+	}
+	if probe.savedProfile != saved {
+		probe.liveProfile = claudeUsageProfile{}
+	}
+	probe.savedProfile, probe.profileAt = saved, now
 	resp, err := h.usageUpstreamCall(ctx, auth, http.MethodGet, claudeauth.ProfileURL, nil)
 	if err != nil || resp.status != http.StatusOK || !ojson.ValidBytes(resp.body) {
 		return
@@ -578,7 +607,10 @@ func (h *Handler) checkClaudeProfile(ctx context.Context, auth *coreauth.Auth, p
 	probe.liveProfile = claudeUsageProfile{account: saved.account, organizationType: org.Get("organization_type").String(), tier: org.Get("rate_limit_tier").String()}
 }
 
+const claudeUltraPlan = "Ultra"
+
 // https://claude.com/pricing publishes separate session and weekly limits.
+// Ultra was called Max 20x, and the profile endpoint still reports that tier.
 func (p claudeUsageProfile) capacity() (string, map[string]int) {
 	org, tier := strings.ToLower(p.organizationType), strings.ToLower(p.tier)
 	switch {
@@ -586,10 +618,10 @@ func (p claudeUsageProfile) capacity() (string, map[string]int) {
 		return "Pro", map[string]int{windowFiveHour: 1, windowWeekly: 1}
 	case (org == "" || org == "claude_max") && tier == "default_claude_max_5x":
 		return "Max 5x", map[string]int{windowFiveHour: 5, windowWeekly: 5}
-	case (org == "" || org == "claude_max") && tier == "default_claude_max_20x":
-		return "Max 20x", map[string]int{windowFiveHour: 20, windowWeekly: 20}
-	case org == "claude_ultra":
-		return "Ultra", map[string]int{windowWeekly: 10}
+	case org == "claude_ultra" || ((org == "" || org == "claude_max") && tier == "default_claude_max_20x"):
+		// The temporary five-hour limit of unverified accounts has no
+		// published Pro equivalent.
+		return claudeUltraPlan, map[string]int{windowWeekly: 10}
 	case org == "claude_max":
 		return "Max · capacity unknown", nil
 	default:
@@ -607,6 +639,8 @@ func combineUsageWindows(provider string, accounts []usageAccount, now time.Time
 			if account.Disabled {
 				continue
 			}
+			// Keep the window listed even when every account is free of it.
+			reported = reported || slices.Contains(account.UnlimitedWindows, kind)
 			for _, w := range account.Windows {
 				if w.Kind != kind {
 					continue
@@ -855,9 +889,10 @@ func (h *Handler) probeUsage(ctx context.Context, auth *coreauth.Auth, previous 
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "claude":
 		errProbe = h.probeClaudeUsage(ctx, auth, probe)
-		if previous != nil && previous.savedProfile.account != "" {
-			probe.savedProfile, probe.liveProfile = previous.savedProfile, previous.liveProfile
-		} else if errProbe == nil {
+		if previous != nil {
+			probe.savedProfile, probe.liveProfile, probe.profileAt = previous.savedProfile, previous.liveProfile, previous.profileAt
+		}
+		if errProbe == nil {
 			h.checkClaudeProfile(ctx, auth, probe)
 		}
 	case "codex":
@@ -926,6 +961,7 @@ func (h *Handler) probeClaudeUsage(ctx context.Context, auth *coreauth.Auth, pro
 	}
 	root := ojson.ParseBytes(resp.body)
 	probe.windows = parseClaudeUsageWindows(root)
+	probe.noFiveHour = claudeReportsNoFiveHour(root)
 	probe.resets = parseClaudeResetCredits(root.Get("cedar_ember"), time.Now())
 	probe.resetsErr = ""
 	if probe.resets != nil {
@@ -934,6 +970,20 @@ func (h *Handler) probeClaudeUsage(ctx context.Context, auth *coreauth.Auth, pro
 		probe.resetsErr = "The provider did not report reset credits."
 	}
 	return nil
+}
+
+// claudeReportsNoFiveHour distinguishes a complete answer without a five-hour
+// limit from a partial or malformed one. The weekly window must be readable.
+func claudeReportsNoFiveHour(root ojson.Result) bool {
+	if fiveHour := root.Get("five_hour"); fiveHour.Exists() && fiveHour.Type != ojson.Null {
+		return false
+	}
+	session := false
+	root.Get("limits").ForEach(func(_, limit ojson.Result) bool {
+		session = limit.Get("kind").String() == "session"
+		return !session
+	})
+	return !session && slices.ContainsFunc(parseClaudeUsageWindows(root), func(w usageWindow) bool { return w.Kind == windowWeekly })
 }
 
 func parseClaudeUsageWindows(root ojson.Result) []usageWindow {

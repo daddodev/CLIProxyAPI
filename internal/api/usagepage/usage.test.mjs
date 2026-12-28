@@ -449,3 +449,54 @@ test('Claude gauges weight capacity, reserves and usage while account bars stay 
         assert.match(gauge(), /No known capacity and usage/)
     }
 })
+
+test("an account without a 5h limit is available without adding to the percentages", () => {
+    const ctx = vm.createContext({
+        round: (x, n) => Number(x.toFixed(n)), esc: String, state: {}, relTime: (x) => `at ${x}`, absTime: String, absShort: String,
+        fmtPct: (x) => x + "%", pctParts: (x) => x + "%",
+    })
+    vm.runInContext(section("const winKey =", "const OUTCOMES ="), ctx)
+    const soon = new Date(Date.now() + 3600000).toISOString()
+    const later = new Date(Date.now() + 7200000).toISOString()
+    const five = { kind: "five_hour", label: "5h" }
+    const weekly = { kind: "weekly", label: "Weekly" }
+    const pro = () => ({ auth_index: "pro", label: "Pro", status: "ok", pro_units: { five_hour: 1, weekly: 1 }, quota_5h_remaining_percent: 50,
+        windows: [{ ...five, used_percent: 56, resets_at: soon }, { ...weekly, used_percent: 0 }] })
+    const ultra = (change = {}) => ({ auth_index: "ultra", label: "Ultra", status: "ok", pro_units: { weekly: 10 }, unlimited_windows: ["five_hour"],
+        windows: [{ ...weekly, used_percent: 0, resets_at: later }], ...change })
+    const gauge = (w, ...accounts) => ctx.gaugeHtml({ provider: "claude", label: "Claude" }, w, accounts.map((a) => ({ a })))
+    const cell = (a) => ctx.accountHtml({ a }, [five, weekly], false, 2, "", { provider: "claude" })
+
+    const pool = gauge(five, pro(), ultra())
+    assert.match(pool, /No limit<\/div><div class="g-cap">0% of 100% Pro</)
+    assert.match(pool, /\+44% reserved/)
+    assert.match(pool, /1 available, no 5h limit/)
+    assert.doesNotMatch(pool, /included|blocked|class="g-val full"/)
+    assert.match(gauge(weekly, pro(), ultra()), /1100% left of 1100% Pro/)
+    assert.match(cell(ultra()), /No 5h limit/)
+
+    // Its weekly window, weekly reserve or a cooldown makes it unavailable.
+    for (const change of [
+        { windows: [{ ...weekly, used_percent: 100, resets_at: later }] },
+        { windows: [{ ...weekly, used_percent: 80, resets_at: later }], quota_weekly_remaining_percent: 20 },
+        { status: "cooldown", cooldown_until: later },
+    ]) {
+        const blocked = gauge(five, pro(), ultra(change))
+        assert.match(blocked, /class="g-val full">0%/)
+        assert.match(blocked, /1 blocked, no 5h limit/)
+        assert.doesNotMatch(blocked, /No limit<|available, no/)
+        assert.match(gauge(five, ultra(change)), /1 blocked, no 5h limit.*Usable/)
+    }
+    assert.match(gauge(five, ultra()), /1 available, no 5h limit/)
+    assert.doesNotMatch(gauge(five, pro(), ultra({ disabled: true })), /no 5h limit/)
+
+    // A failed read is missing data, not a missing limit.
+    const failed = ultra({ unlimited_windows: undefined, error: "Read failed" })
+    assert.match(cell(failed), /No data/)
+    assert.match(gauge(five, pro(), failed), /class="g-val full">0%[^]*1 of 2 included/)
+
+    // An unverified account's temporary limit shows its percentage only.
+    const unverified = ultra({ unlimited_windows: undefined, windows: [{ ...five, used_percent: 30 }, { ...weekly, used_percent: 0 }] })
+    assert.match(cell(unverified), /70%<\/b> left[^]*30% used · capacity unknown/)
+    assert.match(gauge(five, pro(), unverified), /of 100% Pro[^]*1 of 2 included/)
+})
