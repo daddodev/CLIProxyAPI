@@ -31,7 +31,7 @@ test("usage breakdown switches dimensions, escapes labels, and marks partial cos
         nf: new Intl.NumberFormat("en"), pctFmt: new Intl.NumberFormat("en", { style: "percent" }),
         fmtTok: String, fmtUsd: (n) => `$${n.toFixed(2)}`, round: Math.round,
     })
-    vm.runInContext(section("const $ =", "const round =") + section("function breakdownHtml", "function renderBreakdown"), context)
+    vm.runInContext(section("const $ =", "const round =") + section("// Cache writes with an unknown", "class Chart {") + section("function breakdownHtml", "function renderBreakdown"), context)
     const row = { project: "<Website>", auth_index: "account-1", provider: "claude", requests: 2, failed_requests: 1, total_tokens: 40, cost_usd: 1.2, cost_breakdown: {}, priced: false }
     const history = { totals: row, breakdown: { projects: [row], accounts: [row], project_accounts: [row] } }
     const providers = [{ provider: "claude", label: "Claude", accounts: [{ auth_index: "account-1", label: "<Personal>" }] }]
@@ -41,6 +41,9 @@ test("usage breakdown switches dimensions, escapes labels, and marks partial cos
     assert.match(render("accounts"), /&lt;Personal&gt;/)
     assert.doesNotMatch(render("accounts"), /<th scope="col">Project/)
     assert.match(render("project_accounts"), /&lt;Website&gt;.*&lt;Personal&gt;.*\$1.20.*partial/)
+    assert.doesNotMatch(render("projects"), /min\./)
+    Object.assign(row, { cost_max_usd: 3, assumed_cache_write_tokens: 10 })
+    assert.match(render("projects"), /up to \$3\.00: 10 cache-write tokens[^>]*>min\./)
     const unknown = context.breakdownHtml({ breakdown: { project_accounts: [{}] } }, "project_accounts", [])
     assert.match(unknown, /Unassigned.*Unknown account.*Unpriced/)
 })
@@ -505,13 +508,15 @@ test("a gap in the data never looks like an hour without use", () => {
     const context = vm.createContext({
         nf: new Intl.NumberFormat("en"), fmtTok: String, fmtUsd: (n) => `$${n.toFixed(2)}`, absShort: (iso) => iso.slice(11, 16),
     })
-    vm.runInContext(section("const $ =", "const round =") + section("// ---------- Data coverage", "class Chart {") + ";this.hatched = coverageHatched", context)
-    const { coverageNote, coverageNoticesHtml, costRangeNote, hatched } = context
+    vm.runInContext(section("const $ =", "const round =") + section("// ---------- Data coverage", "class Chart {") + ";this.hatched = coverageHatched; this.incomplete = incomplete", context)
+    const { coverageNote, coverageNoticesHtml, costRangeNote, hatched, incomplete } = context
 
     assert.equal(coverageNote(undefined, true), "")
     assert.match(coverageNote({ status: "missing", seconds: 3000 }, true), /missing: not recorded for 50 min/)
     assert.match(coverageNote({ status: "recovered", seconds: 60 }), /other clients/)
     assert.equal(coverageNote({ status: "offline", seconds: 12 }), "")
+    assert.match(coverageNote({ status: "offline", seconds: 600 }), /off for 10 min/)
+    assert.ok(!incomplete({ status: "offline", seconds: 12 }) && incomplete({ status: "offline", seconds: 600 }) && !incomplete(undefined))
     assert.match(coverageNote({ status: "untracked", seconds: 3600 }, true), /may be missing/)
     assert.equal(coverageNote({ status: "untracked", seconds: 3600 }, false), "")
     assert.ok(hatched({ status: "missing" }) && hatched({ status: "unsaved" }) && !hatched({ status: "offline" }) && !hatched(undefined))
@@ -524,9 +529,9 @@ test("a gap in the data never looks like an hour without use", () => {
     assert.match(failing, /not been saved since 08:10. 1,950 requests are only in memory/)
     assert.match(failing, /&lt;readonly&gt;/)
     assert.match(failing, /missing for 15 h 35 min in this range, in 2 periods. The longest is 08:10 to 23:40/)
-    assert.match(coverageNoticesHtml({ health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 2, fallback_through: "x" } }), /2 requests are kept in the fallback file/)
+    assert.match(coverageNoticesHtml({ health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 2, fallback_through: "2026-12-28T09:30:00Z" } }), /2 requests are in memory, with a copy in the fallback file up to 09:30/)
     assert.match(coverageNoticesHtml({ health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 0 } }), /New usage will be kept in memory/)
 
     assert.equal(costRangeNote({ cost_usd: 5, cost_max_usd: 5, assumed_cache_write_tokens: 0 }), "")
-    assert.equal(costRangeNote({ cost_usd: 5, cost_max_usd: 8, assumed_cache_write_tokens: 100 }), "up to $8.00: 100 cache-write tokens have no recorded lifetime")
+    assert.equal(costRangeNote({ cost_usd: 5, cost_max_usd: 8, assumed_cache_write_tokens: 100 }), "up to $8.00: 100 cache-write tokens have no known lifetime or 1-hour price")
 })

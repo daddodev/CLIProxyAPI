@@ -2303,13 +2303,15 @@ function fmtSpan(seconds) {
     return h < 48 ? `${h} h${m % 60 ? ` ${m % 60} min` : ""}` : `${Math.round(h / 24)} days`
 }
 
-// A restart takes seconds, so short offline time is not worth a note.
+// A restart takes seconds, so an hour with short offline time still counts as covered.
+const incomplete = (c) => !!c && !(c.status === "offline" && c.seconds < 60)
+
 function coverageNote(c, empty) {
-    if (!c) return ""
+    if (!incomplete(c)) return ""
     if (c.status === "missing") return `Usage may be missing: not recorded for ${fmtSpan(c.seconds)}`
     if (c.status === "unsaved") return "Includes usage that is not saved to disk"
     if (c.status === "recovered") return "Filled in from local transcripts; usage by other clients is missing"
-    if (c.status === "offline") return c.seconds >= 60 ? `Recorder was off for ${fmtSpan(c.seconds)}` : ""
+    if (c.status === "offline") return `Recorder was off for ${fmtSpan(c.seconds)}`
     return empty ? "Gaps were not tracked yet, so usage may be missing" : ""
 }
 
@@ -2320,7 +2322,7 @@ function coverageNoticesHtml(h) {
     const health = h?.health
     if (health?.status === "not_saving") {
         const held = !health.buffered_requests ? "New usage will be kept in memory."
-            : `${nf.format(health.buffered_requests)} requests are ${health.fallback_through ? "kept in the fallback file" : "only in memory and will be lost if the proxy stops"}.`
+            : `${nf.format(health.buffered_requests)} requests are ${health.fallback_through ? `in memory, with a copy in the fallback file up to ${absShort(health.fallback_through)}` : "only in memory and will be lost if the proxy stops"}.`
         out.push(`<div class="notice bad" role="alert" data-key="unsaved"><span>Usage has not been saved since ${esc(absShort(health.saved_through))}. ${esc(held)}${health.error ? ` <span class="muted">${esc(health.error)}</span>` : ""}</span></div>`)
     }
     if (health?.lost_requests > 0) out.push(`<div class="notice bad" data-key="dropped"><span>${esc(nf.format(health.lost_requests))} requests were dropped because the buffer was full.</span></div>`)
@@ -2338,7 +2340,7 @@ function coverageNoticesHtml(h) {
 function costRangeNote(e) {
     if (!(e?.assumed_cache_write_tokens > 0)) return ""
     const max = e.cost_max_usd > e.cost_usd ? `up to ${fmtUsd(e.cost_max_usd)}: ` : ""
-    return `${max}${fmtTok(e.assumed_cache_write_tokens)} cache-write tokens have no recorded lifetime`
+    return `${max}${fmtTok(e.assumed_cache_write_tokens)} cache-write tokens have no known lifetime or 1-hour price`
 }
 
 class Chart {
@@ -2428,7 +2430,7 @@ class Chart {
         const total = d.buckets.reduce((a, b) => a + b.total, 0)
         const peak = d.buckets.reduce((a, b) => (b.total > a.total ? b : a), d.buckets[0] || { total: 0 })
         const aria = `${this.label}, ${d.range.toLowerCase()} by ${d.gran}. Total ${d.fmt(total)}${peak?.total ? `, peak ${d.fmt(peak.total)} at ${bucketTitle(d.gran, peak)}` : ""}.`
-        patch(this.svgEl, `<svg data-key="svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(aria)}"><defs><pattern id="cov-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7"/></pattern></defs><g>${grid}</g><g>${cov}</g><g>${bars}</g><g>${xl}</g></svg>${total ? "" : `<div class="chart-empty" data-key="empty">${d.buckets.some((b) => b.coverage) ? "No data" : "No activity"} in this range</div>`}`)
+        patch(this.svgEl, `<svg data-key="svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(aria)}"><defs><pattern id="cov-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7"/></pattern></defs><g>${grid}</g><g>${cov}</g><g>${bars}</g><g>${xl}</g></svg>${total ? "" : `<div class="chart-empty" data-key="empty">${d.buckets.some((b) => incomplete(b.coverage)) ? "No data" : "No activity"} in this range</div>`}`)
         this.el.setAttribute("aria-label", `${this.label} chart. Use left and right arrow keys to inspect buckets.`)
         this.layout = { m, W, H, pw, ph, band, n }
         if (state.hover) this.showHover(state.hover.idx, state.hover.src === this.name)
@@ -2482,7 +2484,7 @@ class Chart {
     tipText(idx) {
         const { b, rows } = this.tipRows(idx)
         const d = this.data
-        return `${bucketTitle(d.gran, b)}: ${rows.map((r) => `${r.label} ${d.fmt(r.v)}`).join(", ") || (b.coverage ? "no data" : "no activity")}. Total ${d.fmt(b.total)}. ${coverageNote(b.coverage, !b.total)}`
+        return `${bucketTitle(d.gran, b)}: ${rows.map((r) => `${r.label} ${d.fmt(r.v)}`).join(", ") || (incomplete(b.coverage) ? "no data" : "no activity")}. Total ${d.fmt(b.total)}. ${coverageNote(b.coverage, !b.total)}`
     }
 
     showHover(idx, withTip) {
@@ -2501,7 +2503,7 @@ class Chart {
         const shown = rows.slice(0, 8)
         const more = rows.length - shown.length
         this.tip.innerHTML = `<div class="tip-h">${esc(bucketTitle(d.gran, b))}${b.partial ? "<span>in progress</span>" : ""}</div>
-            ${shown.map((r) => `<div class="tip-r" style="--c:${r.color}"><i></i><span>${esc(r.label)}</span><b>${esc(d.fmt(r.v))}</b></div>`).join("") || `<div class="tip-r"><i style="background:none"></i><span class="muted">${b.coverage ? "No data" : "No activity"}</span><b></b></div>`}
+            ${shown.map((r) => `<div class="tip-r" style="--c:${r.color}"><i></i><span>${esc(r.label)}</span><b>${esc(d.fmt(r.v))}</b></div>`).join("") || `<div class="tip-r"><i style="background:none"></i><span class="muted">${incomplete(b.coverage) ? "No data" : "No activity"}</span><b></b></div>`}
             ${more > 0 ? `<div class="tip-r"><i style="background:none"></i><span class="muted">+${more} more</span><b></b></div>` : ""}
             <div class="tip-r tip-t"><i style="background:none"></i><span>Total</span><b>${esc(d.fmt(b.total))}</b></div>
             ${d.metric === "cost" && b.unpriced > 0 ? `<div class="tip-n">${esc(fmtTok(b.unpriced))} unpriced tokens excluded</div>` : ""}
@@ -2556,7 +2558,7 @@ function breakdownHtml(history, mode, providers) {
     const usg = history.totals || {}
     const cost = (r) => {
         if (!r.cost_breakdown) return `<span class="unpriced">Unpriced</span>`
-        return `${esc(fmtUsd(r.cost_usd || 0))}${r.priced === false ? ` <span class="unpriced" title="Some usage has no price and is excluded">partial</span>` : ""}`
+        return `${esc(fmtUsd(r.cost_usd || 0))}${r.priced === false ? ` <span class="unpriced" title="Some usage has no price and is excluded">partial</span>` : ""}${costRangeNote(r) ? ` <span class="unpriced" title="${esc(costRangeNote(r))}">min.</span>` : ""}`
     }
     const metrics = (r) => `<td class="num">${esc(nf.format(r.requests || 0))}</td><td class="num">${esc(nf.format(r.failed_requests || 0))}</td><td class="num" title="${esc(nf.format(r.total_tokens || 0))} tokens">${esc(fmtTok(r.total_tokens || 0))}</td>`
     return `<table class="tbl" data-key="breakdown-${mode}">
@@ -2605,7 +2607,10 @@ function renderActivity() {
     const req = tot.requests || 0
     const catMeter = CATS.map((c) => `<i style="width:${tot.total_tokens ? round(((tot[c.tok] || 0) / tot.total_tokens) * 100, 2) : 0}%;background:${c.color}" title="${esc(c.label)}"></i>`).join("")
     patch($("#tiles"), [
-        tile("cost", "Est. API cost", esc(fmtUsd(tot.cost_usd || 0)), unpriced.length ? `<span class="pill pill-unpriced">${unpriced.length} unpriced</span><span>excluded from cost</span>` : costRangeNote(tot) ? `<span title="${esc(costRangeNote(tot))}">${tot.cost_max_usd > tot.cost_usd ? `up to ${esc(fmtUsd(tot.cost_max_usd))}, ` : ""}some cache prices assumed</span>` : `<span>at API list prices</span>`),
+        tile("cost", "Est. API cost", esc(fmtUsd(tot.cost_usd || 0)), [
+            unpriced.length ? `<span class="pill pill-unpriced">${unpriced.length} unpriced</span><span>excluded from cost</span>` : "",
+            costRangeNote(tot) ? `<span title="${esc(costRangeNote(tot))}">${tot.cost_max_usd > tot.cost_usd ? `up to ${esc(fmtUsd(tot.cost_max_usd))}, ` : ""}some cache prices assumed</span>` : "",
+        ].join("") || `<span>at API list prices</span>`),
         tile("tokens", "Tokens", esc(fmtTok(tot.total_tokens || 0)), `<span>in ${esc(fmtTok(tot.input_tokens || 0))}</span><span>out ${esc(fmtTok(tot.output_tokens || 0))}</span>`, `<div class="tile-meter" aria-hidden="true">${catMeter}</div>`),
         tile("cache", "Cache hit share", esc(pct1Fmt.format(hit)), `<span>of prompt tokens read from cache</span>`, `<div class="tile-meter" aria-hidden="true"><i style="width:${round(hit * 100, 2)}%;background:${CATS[1].color}"></i></div>`),
         tile("req", "Requests", esc(nf.format(req)), `<span>${req ? `${esc(fmtTok((tot.total_tokens || 0) / req))} tokens / request` : "no requests"}</span>`),
