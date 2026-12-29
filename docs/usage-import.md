@@ -84,6 +84,8 @@ period from the transcripts even though it lies after the normal cutoff:
 ```
 
 Start just after the last answer that was saved and end when recording resumed.
+Requests are recorded under their start, so one that began in the gap and ended
+after it is live usage inside the gap. End before the minute the command names.
 The command refuses a period with live usage in any full minute (or full hour,
 for compacted history). Usage in a partial minute at either end is not checked.
 Only name homes whose sessions use this proxy. Repeating the import adds nothing.
