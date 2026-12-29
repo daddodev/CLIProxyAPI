@@ -90,7 +90,8 @@ The command refuses a period with live usage in any full minute (or full hour,
 for compacted history). Usage in a partial minute at either end is not checked.
 Only name homes whose sessions use this proxy. Repeating the import adds nothing.
 The dashboard then shows the period as filled in from transcripts, because usage
-by other clients in it stays unknown.
+by other clients in it stays unknown. If a fallback file exists for the period,
+start the proxy with it first: it has all clients' usage and transcripts do not.
 
 ## Check the history against the transcripts
 
