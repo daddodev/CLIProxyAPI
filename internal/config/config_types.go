@@ -827,6 +827,9 @@ type UsageHistoryConfig struct {
 	Disabled bool `yaml:"disabled" json:"disabled"`
 	// Path is the SQLite database file. Defaults to usage-history.db inside the auth directory.
 	Path string `yaml:"path,omitempty" json:"path,omitempty"`
+	// FallbackPath is a directory on another disk that keeps unsaved usage while
+	// the database cannot be written. Empty keeps unsaved usage only in memory.
+	FallbackPath string `yaml:"fallback-path,omitempty" json:"fallback-path,omitempty"`
 	// Projects maps SHA-256 fingerprints of incoming proxy API keys to project names.
 	Projects map[string]string `yaml:"projects,omitempty" json:"projects,omitempty"`
 }

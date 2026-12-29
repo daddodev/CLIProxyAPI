@@ -1519,6 +1519,9 @@ observability:
       disabled: false
       # Defaults to usage-history.db inside auth-dir.
       # path: "/path/to/usage-history.db"
+      # Directory on another disk that keeps unsaved usage while the database
+      # cannot be written. Without it, that usage is lost if the proxy stops.
+      # fallback-path: "/other/disk/usage-history"
       # Give each project its own client key in access.api-keys, then map the
       # lowercase SHA-256 fingerprint of each key to a project name:
       # projects:

@@ -39,12 +39,18 @@ type UsageEntry struct {
 	InputTokens      int64          `json:"input_tokens"`
 	CacheReadTokens  int64          `json:"cache_read_tokens"`
 	CacheWriteTokens int64          `json:"cache_write_tokens"`
+	CacheWrite5m     int64          `json:"cache_write_5m_tokens"`
+	CacheWrite1h     int64          `json:"cache_write_1h_tokens"`
 	OutputTokens     int64          `json:"output_tokens"`
 	ReasoningTokens  int64          `json:"reasoning_tokens"`
 	TotalTokens      int64          `json:"total_tokens"`
 	CostUSD          float64        `json:"cost_usd"`
 	Priced           bool           `json:"priced"`
 	CostBreakdown    *CostBreakdown `json:"cost_breakdown"`
+	// AssumedCacheWriteTokens were priced at the 5-minute rate because their
+	// lifetime was not recorded. CostMaxUSD prices them at the 1-hour rate.
+	AssumedCacheWriteTokens int64   `json:"assumed_cache_write_tokens"`
+	CostMaxUSD              float64 `json:"cost_max_usd"`
 
 	// unpricedRows counts contributing rows without a price. Their tokens are
 	// counted but their cost is excluded from the estimate.
@@ -57,6 +63,8 @@ func (e *UsageEntry) add(c Counters, cost CostBreakdown, priced bool) {
 	e.InputTokens += c.UncachedInput
 	e.CacheReadTokens += c.CacheRead
 	e.CacheWriteTokens += c.CacheWrite
+	e.CacheWrite5m += c.CacheWrite5m
+	e.CacheWrite1h += c.CacheWrite1h
 	e.OutputTokens += c.Output
 	e.ReasoningTokens += c.Reasoning
 	e.TotalTokens += c.UncachedInput + c.CacheRead + c.CacheWrite + c.Output + c.Unclassified
@@ -75,13 +83,18 @@ func (e *UsageEntry) finish() {
 	e.Priced = e.CostBreakdown != nil && e.unpricedRows == 0
 	if e.CostBreakdown == nil {
 		e.CostUSD = 0
+		return
 	}
+	e.AssumedCacheWriteTokens = e.CostBreakdown.assumedWrites
+	e.CostMaxUSD = e.CostUSD + e.CostBreakdown.extra
 }
 
 // Bucket is one time bucket.
 type Bucket struct {
 	Start  time.Time     `json:"start"`
 	Series []*UsageEntry `json:"series"`
+	// Coverage is set when some usage in the bucket may be missing or unsaved.
+	Coverage *Coverage `json:"coverage,omitempty"`
 }
 
 // PricingInfo reports the price table state.
@@ -97,6 +110,8 @@ type HistoryResult struct {
 	From        time.Time     `json:"from"`
 	To          time.Time     `json:"to"`
 	Pricing     PricingInfo   `json:"pricing"`
+	Health      Health        `json:"health"`
+	Gaps        []Gap         `json:"gaps"`
 	Buckets     []Bucket      `json:"buckets"`
 	Totals      *UsageEntry   `json:"totals"`
 	Models      []*UsageEntry `json:"models"`
@@ -181,16 +196,18 @@ func (s *Store) History(ctx context.Context, q HistoryQuery, rates RateTable) (*
 	}
 	end := nextBucket(starts[len(starts)-1], q.Granularity)
 
-	rows, errRows := s.queryRows(ctx, first.UTC(), end.UTC(), q.Breakdown)
+	snap, errRows := s.readSnapshot(ctx, first.UTC(), end.UTC(), q.Breakdown)
 	if errRows != nil {
 		return nil, errRows
 	}
+	health := s.Health()
+	gaps := coverageGaps(snap, health, s.now())
 
 	type seriesKey struct{ provider, model string }
 	buckets := make([]Bucket, len(starts))
 	bucketSeries := make([]map[seriesKey]*UsageEntry, len(starts))
 	for i, start := range starts {
-		buckets[i] = Bucket{Start: start, Series: []*UsageEntry{}}
+		buckets[i] = Bucket{Start: start, Series: []*UsageEntry{}, Coverage: bucketCoverage(gaps, start, nextBucket(start, q.Granularity))}
 		bucketSeries[i] = make(map[seriesKey]*UsageEntry)
 	}
 	totals := &UsageEntry{}
@@ -200,7 +217,7 @@ func (s *Store) History(ctx context.Context, q HistoryQuery, rates RateTable) (*
 		attribution = newAttributionTotals()
 	}
 
-	for _, row := range rows {
+	for _, row := range snap.rows {
 		var cost CostBreakdown
 		priced := false
 		if rates != nil {
@@ -267,6 +284,13 @@ func (s *Store) History(ctx context.Context, q HistoryQuery, rates RateTable) (*
 		Buckets:     buckets,
 		Totals:      totals,
 		Models:      modelList,
+		Health:      health,
+		Gaps:        []Gap{},
+	}
+	for _, gap := range gaps {
+		if gap.From.Before(end) && gap.To.After(first) {
+			result.Gaps = append(result.Gaps, gap)
+		}
 	}
 	if attribution != nil {
 		result.Breakdown = attribution.finish()

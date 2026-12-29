@@ -30,21 +30,11 @@ func runUsageImport(ctx context.Context, args []string, defaultConfig string, st
 	}
 	configPath := flags.String("config", defaultConfig, "Server config used to locate the history database")
 	database := flags.String("database", "", "History database path (overrides --config)")
-	provider := flags.String("provider", "both", "Import codex, claude, or both")
+	homes := addTranscriptFlags(flags)
 	dryRun := flags.Bool("dry-run", false, "Preview the import without changing the database or config")
 	beforeRaw := flags.String("before", "", "Earlier exclusive RFC3339 cutoff (cannot extend into live history)")
-	var codexHomes, claudeHomes []string
-	appendHome := func(homes *[]string) func(string) error {
-		return func(value string) error {
-			if strings.TrimSpace(value) == "" {
-				return errors.New("home directory must not be empty")
-			}
-			*homes = append(*homes, value)
-			return nil
-		}
-	}
-	flags.Func("codex-home", "Codex home to read; repeat for multiple homes (default CODEX_HOME or ~/.codex)", appendHome(&codexHomes))
-	flags.Func("claude-home", "Claude home to read; repeat for multiple homes (default CLAUDE_CONFIG_DIR or ~/.claude)", appendHome(&claudeHomes))
+	fromRaw := flags.String("from", "", "Recover a lost period: RFC3339 start (requires --to)")
+	toRaw := flags.String("to", "", "Exclusive RFC3339 end of the lost period")
 	if errParse := flags.Parse(args); errParse != nil {
 		if errors.Is(errParse, flag.ErrHelp) {
 			return 0
@@ -58,19 +48,21 @@ func runUsageImport(ctx context.Context, args []string, defaultConfig string, st
 	if flags.NArg() != 0 {
 		return fail(errors.New("unexpected positional arguments"))
 	}
-	if *provider != "codex" && *provider != "claude" && *provider != "both" {
-		return fail(errors.New("--provider must be codex, claude, or both"))
+	if errHomes := homes.validate(); errHomes != nil {
+		return fail(errHomes)
 	}
-	if (*provider == "codex" && len(claudeHomes) > 0) || (*provider == "claude" && len(codexHomes) > 0) {
-		return fail(errors.New("home flags must match --provider"))
-	}
-	var before time.Time
-	if *beforeRaw != "" {
-		var errBefore error
-		before, errBefore = time.Parse(time.RFC3339, *beforeRaw)
-		if errBefore != nil {
-			return fail(fmt.Errorf("--before must be an RFC3339 timestamp: %w", errBefore))
+	times := make([]time.Time, 3)
+	for i, option := range []struct{ name, raw string }{{"before", *beforeRaw}, {"from", *fromRaw}, {"to", *toRaw}} {
+		if option.raw == "" {
+			continue
 		}
+		var errTime error
+		if times[i], errTime = time.Parse(time.RFC3339, option.raw); errTime != nil {
+			return fail(fmt.Errorf("--%s must be an RFC3339 timestamp: %w", option.name, errTime))
+		}
+	}
+	if times[1].IsZero() != times[2].IsZero() {
+		return fail(errors.New("--from and --to must be used together"))
 	}
 	_ = godotenv.Load()
 	databasePath := *database
@@ -97,6 +89,57 @@ func runUsageImport(ctx context.Context, args []string, defaultConfig string, st
 		return fail(errHome)
 	}
 	databasePath = expandUsageHome(databasePath, homeDirectory)
+	sources, errSources := homes.sources(homeDirectory)
+	if errSources != nil {
+		return fail(errSources)
+	}
+	result, errImport := usagehistory.Import(ctx, databasePath, usagehistory.ImportOptions{
+		Sources: sources, Before: times[0], From: times[1], To: times[2], DryRun: *dryRun,
+	})
+	// On failure, earlier batches may already be committed. The summary makes that visible.
+	if errEncode := json.NewEncoder(stdout).Encode(result); errEncode != nil {
+		return fail(fmt.Errorf("write import summary: %w", errEncode))
+	}
+	if errImport != nil {
+		return fail(errImport)
+	}
+	return 0
+}
+
+// transcriptHomes selects local transcript directories from command flags.
+type transcriptHomes struct {
+	provider      string
+	codex, claude []string
+}
+
+func addTranscriptFlags(flags *flag.FlagSet) *transcriptHomes {
+	h := &transcriptHomes{}
+	appendHome := func(homes *[]string) func(string) error {
+		return func(value string) error {
+			if strings.TrimSpace(value) == "" {
+				return errors.New("home directory must not be empty")
+			}
+			*homes = append(*homes, value)
+			return nil
+		}
+	}
+	flags.StringVar(&h.provider, "provider", "both", "Read codex, claude, or both")
+	flags.Func("codex-home", "Codex home to read; repeat for multiple homes (default CODEX_HOME or ~/.codex)", appendHome(&h.codex))
+	flags.Func("claude-home", "Claude home to read; repeat for multiple homes (default CLAUDE_CONFIG_DIR or ~/.claude)", appendHome(&h.claude))
+	return h
+}
+
+func (h *transcriptHomes) validate() error {
+	if h.provider != "codex" && h.provider != "claude" && h.provider != "both" {
+		return errors.New("--provider must be codex, claude, or both")
+	}
+	if (h.provider == "codex" && len(h.claude) > 0) || (h.provider == "claude" && len(h.codex) > 0) {
+		return errors.New("home flags must match --provider")
+	}
+	return nil
+}
+
+func (h *transcriptHomes) sources(homeDirectory string) ([]usagehistory.ImportSource, error) {
 	var sources []usagehistory.ImportSource
 	for _, candidate := range []struct {
 		provider string
@@ -105,10 +148,10 @@ func runUsageImport(ctx context.Context, args []string, defaultConfig string, st
 		fallback string
 		dirs     []string
 	}{
-		{"codex", codexHomes, "CODEX_HOME", ".codex", []string{"sessions", "archived_sessions"}},
-		{"claude", claudeHomes, "CLAUDE_CONFIG_DIR", ".claude", []string{"projects"}},
+		{"codex", h.codex, "CODEX_HOME", ".codex", []string{"sessions", "archived_sessions"}},
+		{"claude", h.claude, "CLAUDE_CONFIG_DIR", ".claude", []string{"projects"}},
 	} {
-		if *provider != "both" && *provider != candidate.provider {
+		if h.provider != "both" && h.provider != candidate.provider {
 			continue
 		}
 		explicit := len(candidate.homes) > 0
@@ -128,31 +171,23 @@ func runUsageImport(ctx context.Context, args []string, defaultConfig string, st
 					continue
 				}
 				if errStat != nil {
-					return fail(errStat)
+					return nil, errStat
 				}
 				if !info.IsDir() {
-					return fail(fmt.Errorf("transcript path is not a directory: %s", path))
+					return nil, fmt.Errorf("transcript path is not a directory: %s", path)
 				}
 				sources = append(sources, usagehistory.ImportSource{Provider: candidate.provider, Path: path})
 				found = true
 			}
 			if !found && explicit {
-				return fail(fmt.Errorf("no %s transcript directories found under %s", candidate.provider, home))
+				return nil, fmt.Errorf("no %s transcript directories found under %s", candidate.provider, home)
 			}
 		}
 	}
 	if len(sources) == 0 {
-		return fail(errors.New("no transcript directories found; specify --codex-home or --claude-home"))
+		return nil, errors.New("no transcript directories found; specify --codex-home or --claude-home")
 	}
-	result, errImport := usagehistory.Import(ctx, databasePath, usagehistory.ImportOptions{Sources: sources, Before: before, DryRun: *dryRun})
-	// On failure, earlier batches may already be committed. The summary makes that visible.
-	if errEncode := json.NewEncoder(stdout).Encode(result); errEncode != nil {
-		return fail(fmt.Errorf("write import summary: %w", errEncode))
-	}
-	if errImport != nil {
-		return fail(errImport)
-	}
-	return 0
+	return sources, nil
 }
 
 func expandUsageHome(path, home string) string {

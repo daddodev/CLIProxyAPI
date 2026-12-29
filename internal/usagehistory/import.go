@@ -28,22 +28,27 @@ type ImportSource struct {
 
 // ImportOptions limits imports to history preceding the first live usage bucket.
 // Before can further restrict that exclusive boundary, but cannot extend it.
+//
+// From and To instead recover a period the recorder lost. The period must hold
+// no live usage, because the history cannot tell which requests it already has.
 type ImportOptions struct {
-	Sources []ImportSource
-	Before  time.Time
-	DryRun  bool
+	Sources  []ImportSource
+	Before   time.Time
+	From, To time.Time
+	DryRun   bool
 }
 
 // ImportResult describes committed records, or the records a dry run would import.
 type ImportResult struct {
-	Before       time.Time `json:"before"`
-	DryRun       bool      `json:"dry_run"`
-	Files        int       `json:"files"`
-	Imported     int64     `json:"imported"`
-	Duplicates   int64     `json:"duplicates"`
-	OutsideRange int64     `json:"outside_range"`
-	Malformed    int64     `json:"malformed"`
-	Counters     Counters  `json:"counters"`
+	From         *time.Time `json:"from,omitempty"`
+	Before       time.Time  `json:"before"`
+	DryRun       bool       `json:"dry_run"`
+	Files        int        `json:"files"`
+	Imported     int64      `json:"imported"`
+	Duplicates   int64      `json:"duplicates"`
+	OutsideRange int64      `json:"outside_range"`
+	Malformed    int64      `json:"malformed"`
+	Counters     Counters   `json:"counters"`
 }
 
 type importRecord struct {
@@ -103,82 +108,32 @@ func readImportCutoff(ctx context.Context, db *sql.DB, now time.Time) (time.Time
 	return before, hasEvents, nil
 }
 
-// Import reconstructs token history from local transcripts without assigning an upstream account.
-// Dry runs open an existing database read-only and never create one. Each write batch commits
-// its deduplication keys and rollups together, so interrupted imports can be safely repeated.
-func Import(ctx context.Context, databasePath string, opts ImportOptions) (result ImportResult, err error) {
-	if errContext := ctx.Err(); errContext != nil {
-		return result, errContext
+// checkRecoveryPeriod refuses a period with live usage in a bucket that lies
+// entirely inside it. Imported usage is fine: its events are deduplicated.
+func checkRecoveryPeriod(ctx context.Context, db *sql.DB, from, to time.Time) error {
+	if !from.Before(to) || to.After(time.Now()) {
+		return errors.New("the recovery period must have a start and an end, in order and in the past")
 	}
-	if len(opts.Sources) == 0 {
-		return result, errors.New("at least one transcript source is required")
-	}
-	sources := make([]ImportSource, 0, len(opts.Sources))
-	for _, source := range opts.Sources {
-		if source.Provider != "codex" && source.Provider != "claude" {
-			return result, fmt.Errorf("unsupported usage provider %q", source.Provider)
-		}
-		if strings.TrimSpace(source.Path) == "" {
-			return result, errors.New("transcript source path is empty")
-		}
-		resolved, errResolve := filepath.EvalSymlinks(source.Path)
-		if errResolve != nil {
-			return result, fmt.Errorf("resolve %s transcripts: %w", source.Provider, errResolve)
-		}
-		sources = append(sources, ImportSource{Provider: source.Provider, Path: resolved})
-	}
-
-	var db *sql.DB
-	if opts.DryRun {
-		if _, errStat := os.Stat(databasePath); errStat == nil {
-			absolute, errAbs := filepath.Abs(databasePath)
-			if errAbs != nil {
-				return result, errAbs
-			}
-			uriPath := filepath.ToSlash(absolute)
-			if !strings.HasPrefix(uriPath, "/") {
-				uriPath = "/" + uriPath
-			}
-			u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
-			var errOpen error
-			db, errOpen = sql.Open("sqlite", u.String())
-			if errOpen != nil {
-				return result, fmt.Errorf("open history for preview: %w", errOpen)
-			}
-			defer func() { err = errors.Join(err, db.Close()) }()
-		} else if !errors.Is(errStat, os.ErrNotExist) {
-			return result, errStat
-		}
-	} else {
-		store, errOpen := Open(databasePath)
-		if errOpen != nil {
-			return result, errOpen
-		}
-		defer func() { err = errors.Join(err, store.Close()) }()
-		db = store.db
-	}
-
-	before, hasEvents, errCutoff := readImportCutoff(ctx, db, time.Now())
-	if errCutoff != nil {
-		return result, fmt.Errorf("read import boundary: %w", errCutoff)
-	}
-	if !opts.Before.IsZero() && opts.Before.Before(before) {
-		before = opts.Before.UTC()
-	}
-	result.Before, result.DryRun = before, opts.DryRun
-	seen := make(map[string]struct{})
-	files := make(map[string]struct{})
-	batch := make([]importRecord, 0, importBatchSize)
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if errWrite := importBatch(ctx, db, batch, opts.DryRun, hasEvents, &result); errWrite != nil {
-			return errWrite
-		}
-		batch = batch[:0]
+	if db == nil {
 		return nil
 	}
+	var conflict sql.NullInt64
+	if errQuery := db.QueryRowContext(ctx, `SELECT MIN(bucket) FROM (
+		SELECT bucket, 60 AS length, auth_index FROM usage_minute UNION ALL SELECT bucket, 3600, auth_index FROM usage_hour
+	) WHERE auth_index != ? AND bucket >= ? AND bucket + length <= ?`, importedAuthIndex, from.Unix(), to.Unix()).Scan(&conflict); errQuery != nil {
+		return fmt.Errorf("check recovery period: %w", errQuery)
+	}
+	if conflict.Valid {
+		return fmt.Errorf("the period already has live usage at %s; recovering it would count requests twice", time.Unix(conflict.Int64, 0).Format(time.RFC3339))
+	}
+	return nil
+}
+
+// scanTranscripts passes every usage record to visit. Copies of a request in
+// other files are passed again, so visit has to deduplicate by record ID. Files
+// last written before since cannot hold later records and are skipped.
+func scanTranscripts(ctx context.Context, sources []ImportSource, since time.Time, visit func(*importRecord) error) (scanned int, malformed int64, err error) {
+	files := make(map[string]struct{})
 	for _, source := range sources {
 		errWalk := filepath.WalkDir(source.Path, func(path string, entry fs.DirEntry, errEntry error) error {
 			if errEntry != nil {
@@ -190,6 +145,15 @@ func Import(ctx context.Context, databasePath string, opts ImportOptions) (resul
 			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(entry.Name(), ".jsonl") {
 				return nil
 			}
+			if !since.IsZero() {
+				info, errInfo := entry.Info()
+				if errInfo != nil {
+					return errInfo
+				}
+				if info.ModTime().Before(since) {
+					return nil
+				}
+			}
 			absolute, errAbs := filepath.Abs(path)
 			if errAbs != nil {
 				return errAbs
@@ -199,49 +163,161 @@ func Import(ctx context.Context, databasePath string, opts ImportOptions) (resul
 				return nil
 			}
 			files[fileKey] = struct{}{}
-			result.Files++
 			parser := transcriptParser{provider: source.Provider}
 			return readImportLines(ctx, path, func(line []byte, oversized bool) error {
 				if oversized {
-					result.Malformed++
+					malformed++
 					return nil
 				}
-				record, malformed := parser.parse(line)
-				if malformed {
-					result.Malformed++
+				record, invalid := parser.parse(line)
+				if invalid {
+					malformed++
 				}
 				if record == nil {
 					return nil
 				}
-				if !record.at.Before(before) {
-					result.OutsideRange++
-					return nil
-				}
-				if _, exists := seen[record.id]; exists {
-					result.Duplicates++
-					return nil
-				}
-				seen[record.id] = struct{}{}
-				batch = append(batch, *record)
-				if len(batch) == importBatchSize {
-					return flush()
-				}
-				return nil
+				return visit(record)
 			})
 		})
 		if errWalk != nil {
-			return result, fmt.Errorf("scan %s transcripts: %w", source.Provider, errWalk)
+			return len(files), malformed, fmt.Errorf("scan %s transcripts: %w", source.Provider, errWalk)
 		}
 	}
-	if errFlush := flush(); errFlush != nil {
-		return result, errFlush
-	}
-	return result, nil
+	return len(files), malformed, nil
 }
 
-func importBatch(ctx context.Context, db *sql.DB, records []importRecord, dryRun, hasEvents bool, result *ImportResult) error {
+func resolveSources(requested []ImportSource) ([]ImportSource, error) {
+	if len(requested) == 0 {
+		return nil, errors.New("at least one transcript source is required")
+	}
+	sources := make([]ImportSource, 0, len(requested))
+	for _, source := range requested {
+		if source.Provider != "codex" && source.Provider != "claude" {
+			return nil, fmt.Errorf("unsupported usage provider %q", source.Provider)
+		}
+		if strings.TrimSpace(source.Path) == "" {
+			return nil, errors.New("transcript source path is empty")
+		}
+		resolved, errResolve := filepath.EvalSymlinks(source.Path)
+		if errResolve != nil {
+			return nil, fmt.Errorf("resolve %s transcripts: %w", source.Provider, errResolve)
+		}
+		sources = append(sources, ImportSource{Provider: source.Provider, Path: resolved})
+	}
+	return sources, nil
+}
+
+// openReadOnly opens an existing database without creating or migrating it.
+func openReadOnly(path string) (*sql.DB, error) {
+	absolute, errAbs := filepath.Abs(path)
+	if errAbs != nil {
+		return nil, errAbs
+	}
+	uriPath := filepath.ToSlash(absolute)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
+	return sql.Open("sqlite", u.String())
+}
+
+// Import reconstructs token history from local transcripts without assigning an upstream account.
+// Dry runs open an existing database read-only and never create one. Each write batch commits
+// its deduplication keys and rollups together, so interrupted imports can be safely repeated.
+func Import(ctx context.Context, databasePath string, opts ImportOptions) (result ImportResult, err error) {
+	if errContext := ctx.Err(); errContext != nil {
+		return result, errContext
+	}
+	sources, errSources := resolveSources(opts.Sources)
+	if errSources != nil {
+		return result, errSources
+	}
+	recovering := !opts.From.IsZero() || !opts.To.IsZero()
+	if recovering && !opts.Before.IsZero() {
+		return result, errors.New("a recovery period cannot be combined with a cutoff")
+	}
+
+	var db *sql.DB
+	if opts.DryRun {
+		if _, errStat := os.Stat(databasePath); errStat == nil {
+			var errOpen error
+			db, errOpen = openReadOnly(databasePath)
+			if errOpen != nil {
+				return result, fmt.Errorf("open history for preview: %w", errOpen)
+			}
+		} else if !errors.Is(errStat, os.ErrNotExist) {
+			return result, errStat
+		}
+	} else {
+		var errOpen error
+		db, errOpen = openDatabase(databasePath, "")
+		if errOpen != nil {
+			return result, errOpen
+		}
+		db.SetMaxOpenConns(1)
+	}
+	if db != nil {
+		defer func() { err = errors.Join(err, db.Close()) }()
+	}
+	if !opts.DryRun {
+		if errPrepare := prepareDatabase(db, databasePath, time.Now()); errPrepare != nil {
+			return result, errPrepare
+		}
+	}
+
+	before, hasEvents, errCutoff := readImportCutoff(ctx, db, time.Now())
+	if errCutoff != nil {
+		return result, fmt.Errorf("read import boundary: %w", errCutoff)
+	}
+	if !opts.Before.IsZero() && opts.Before.Before(before) {
+		before = opts.Before.UTC()
+	}
+	if recovering {
+		if errPeriod := checkRecoveryPeriod(ctx, db, opts.From, opts.To); errPeriod != nil {
+			return result, errPeriod
+		}
+		from := opts.From.UTC()
+		result.From, before = &from, opts.To.UTC()
+	}
+	result.Before, result.DryRun = before, opts.DryRun
+	seen := make(map[string]struct{})
+	batch := make([]importRecord, 0, importBatchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if errWrite := importBatch(ctx, db, batch, opts, hasEvents, &result); errWrite != nil {
+			return errWrite
+		}
+		batch = batch[:0]
+		return nil
+	}
+	var errScan error
+	result.Files, result.Malformed, errScan = scanTranscripts(ctx, sources, opts.From, func(record *importRecord) error {
+		if !record.at.Before(before) || record.at.Before(opts.From) {
+			result.OutsideRange++
+			return nil
+		}
+		if _, exists := seen[record.id]; exists {
+			result.Duplicates++
+			return nil
+		}
+		seen[record.id] = struct{}{}
+		batch = append(batch, *record)
+		if len(batch) == importBatchSize {
+			return flush()
+		}
+		return nil
+	})
+	if errScan != nil {
+		return result, errScan
+	}
+	return result, flush()
+}
+
+func importBatch(ctx context.Context, db *sql.DB, records []importRecord, opts ImportOptions, hasEvents bool, result *ImportResult) error {
 	var tx *sql.Tx
-	if !dryRun {
+	if !opts.DryRun {
 		var errBegin error
 		tx, errBegin = db.BeginTx(ctx, nil)
 		if errBegin != nil {
@@ -255,7 +331,7 @@ func importBatch(ctx context.Context, db *sql.DB, records []importRecord, dryRun
 		if errContext := ctx.Err(); errContext != nil {
 			return errContext
 		}
-		if dryRun {
+		if opts.DryRun {
 			if hasEvents {
 				var exists bool
 				if errQuery := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_import_events WHERE id = ?)`, record.id).Scan(&exists); errQuery != nil {
@@ -283,11 +359,10 @@ func importBatch(ctx context.Context, db *sql.DB, records []importRecord, dryRun
 			if record.at.Before(time.Now().UTC().Add(-minuteRetention).Truncate(time.Hour)) {
 				table, resolution = "usage_hour", time.Hour
 			}
-			c := record.counters
+			args := append([]any{record.at.UTC().Truncate(resolution).Unix(), record.provider, record.model, importedAuthIndex, record.tier},
+				record.counters.values()...)
 			if _, errWrite := tx.ExecContext(ctx, `INSERT INTO `+table+` (bucket, provider, model, auth_index, tier, project, `+counterColumns+`)
-				VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)`+upsertSuffix,
-				record.at.UTC().Truncate(resolution).Unix(), record.provider, record.model, importedAuthIndex, record.tier,
-				c.Requests, c.Failed, c.UncachedInput, c.CacheRead, c.CacheWrite, c.Output, c.Reasoning, c.Unclassified); errWrite != nil {
+				VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`+upsertSuffix, args...); errWrite != nil {
 				return errWrite
 			}
 		}
@@ -295,6 +370,11 @@ func importBatch(ctx context.Context, db *sql.DB, records []importRecord, dryRun
 		counters.add(record.counters)
 	}
 	if tx != nil {
+		if result.From != nil {
+			if errGap := recordGap(tx, gapRecovered, opts.From, opts.To, imported); errGap != nil {
+				return fmt.Errorf("mark recovered period: %w", errGap)
+			}
+		}
 		if errCommit := tx.Commit(); errCommit != nil {
 			return fmt.Errorf("commit usage import: %w", errCommit)
 		}

@@ -15,11 +15,33 @@ func prepareSchema(db *sql.DB) error {
 		return errSchema
 	}
 	for _, table := range []string{"usage_minute", "usage_hour"} {
+		if errMigrate := addCacheWriteSplit(tx, table); errMigrate != nil {
+			return fmt.Errorf("migrate %s: %w", table, errMigrate)
+		}
 		if errMigrate := migrateProjectColumn(tx, table); errMigrate != nil {
 			return fmt.Errorf("migrate %s: %w", table, errMigrate)
 		}
 	}
 	return tx.Commit()
+}
+
+// addCacheWriteSplit adds the cache write lifetimes. Existing rows keep zero in
+// both, which marks their lifetime as unknown. The columns have defaults, so an
+// older binary can still open and write the database after a rollback.
+func addCacheWriteSplit(tx *sql.Tx, table string) error {
+	for _, column := range []string{"cache_write_5m", "cache_write_1h"} {
+		var exists bool
+		if errCheck := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&exists); errCheck != nil {
+			return errCheck
+		}
+		if exists {
+			continue
+		}
+		if _, errAdd := tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` INTEGER NOT NULL DEFAULT 0 CHECK (` + column + ` >= 0)`); errAdd != nil {
+			return errAdd
+		}
+	}
+	return nil
 }
 
 // SQLite cannot add a column to a primary key in place. Rebuild both rollups

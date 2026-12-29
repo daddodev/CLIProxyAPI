@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -39,12 +40,14 @@ const (
 	PricingUnavailable = "unavailable"
 )
 
-// TokenRates are USD prices per token.
+// TokenRates are USD prices per token. CacheWrite is the 5-minute price.
+// CacheWrite1h is zero when no 1-hour price is published.
 type TokenRates struct {
-	Input      float64
-	Output     float64
-	CacheRead  float64
-	CacheWrite float64
+	Input        float64
+	Output       float64
+	CacheRead    float64
+	CacheWrite   float64
+	CacheWrite1h float64
 }
 
 // ModelRate holds standard and fast-tier rates for one model.
@@ -62,6 +65,12 @@ type CostBreakdown struct {
 	CacheRead  float64 `json:"cache_read"`
 	CacheWrite float64 `json:"cache_write"`
 	Output     float64 `json:"output"`
+
+	// assumedWrites counts cache writes priced at the 5-minute rate although
+	// their lifetime or 1-hour price is unknown. extra is what they would add
+	// at the 1-hour rate.
+	assumedWrites int64
+	extra         float64
 }
 
 // Total returns the summed cost.
@@ -72,6 +81,8 @@ func (c *CostBreakdown) add(o CostBreakdown) {
 	c.CacheRead += o.CacheRead
 	c.CacheWrite += o.CacheWrite
 	c.Output += o.Output
+	c.assumedWrites += o.assumedWrites
+	c.extra += o.extra
 }
 
 var (
@@ -110,12 +121,20 @@ func (t RateTable) Cost(model, tier string, c Counters) (CostBreakdown, bool) {
 	if tier == TierFast {
 		r = rate.Fast
 	}
-	return CostBreakdown{
+	cost := CostBreakdown{
 		Input:      float64(c.UncachedInput) * r.Input,
 		CacheRead:  float64(c.CacheRead) * r.CacheRead,
 		CacheWrite: float64(c.CacheWrite) * r.CacheWrite,
 		Output:     float64(c.Output) * r.Output,
-	}, true
+	}
+	if r.CacheWrite1h == 0 {
+		cost.assumedWrites = c.CacheWrite1h
+	} else if premium := r.CacheWrite1h - r.CacheWrite; premium != 0 {
+		cost.CacheWrite += float64(c.CacheWrite1h) * premium
+		cost.assumedWrites = c.CacheWrite - c.CacheWrite5m - c.CacheWrite1h
+		cost.extra = float64(cost.assumedWrites) * premium
+	}
+	return cost, true
 }
 
 type liteLLMEntry map[string]json.RawMessage
@@ -160,6 +179,9 @@ func (e liteLLMEntry) readRates(suffix string) (TokenRates, bool) {
 	if v, ok := e.number("cache_creation_input_token_cost" + suffix); ok {
 		r.CacheWrite = v
 	}
+	if v, ok := e.number("cache_creation_input_token_cost_above_1hr" + suffix); ok {
+		r.CacheWrite1h = v
+	}
 	return r, true
 }
 
@@ -189,13 +211,17 @@ func ParseRateTable(data []byte) (RateTable, error) {
 			if _, ok := entry.number("cache_creation_input_token_cost_priority"); !ok && standard.Input > 0 {
 				priority.CacheWrite = priority.Input * standard.CacheWrite / standard.Input
 			}
+			if priority.CacheWrite1h == 0 && standard.Input > 0 {
+				priority.CacheWrite1h = priority.Input * standard.CacheWrite1h / standard.Input
+			}
 			fast = priority
 		} else if multiplier, okMultiplier := entry.fastMultiplier(); okMultiplier {
 			fast = TokenRates{
-				Input:      standard.Input * multiplier,
-				Output:     standard.Output * multiplier,
-				CacheRead:  standard.CacheRead * multiplier,
-				CacheWrite: standard.CacheWrite * multiplier,
+				Input:        standard.Input * multiplier,
+				Output:       standard.Output * multiplier,
+				CacheRead:    standard.CacheRead * multiplier,
+				CacheWrite:   standard.CacheWrite * multiplier,
+				CacheWrite1h: standard.CacheWrite1h * multiplier,
 			}
 		}
 		rate := ModelRate{Standard: standard, Fast: fast}
@@ -247,6 +273,24 @@ func NewPricing(cachePath, proxyURL string) *Pricing {
 	p.loadCache()
 	go p.run()
 	return p
+}
+
+// LoadRateTable returns current prices for command-line use, downloading them
+// when the copy at cachePath is missing or older than a day.
+func LoadRateTable(cachePath string) (RateTable, error) {
+	p := &Pricing{cachePath: cachePath, stop: make(chan struct{})}
+	p.loadCache()
+	if table, status, _ := p.Snapshot(); status == PricingFresh {
+		return table, nil
+	}
+	if errMkdir := os.MkdirAll(filepath.Dir(cachePath), 0o700); errMkdir != nil {
+		return nil, errMkdir
+	}
+	if errRefresh := p.refresh(); errRefresh != nil {
+		return nil, fmt.Errorf("load prices: %w", errRefresh)
+	}
+	table, _, _ := p.Snapshot()
+	return table, nil
 }
 
 // SetProxyURL updates the proxy used for future downloads.

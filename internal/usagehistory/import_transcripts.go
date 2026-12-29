@@ -61,6 +61,10 @@ func parseClaudeImport(envelope transcriptEnvelope) (*importRecord, bool) {
 			Write  int64  `json:"cache_creation_input_tokens"`
 			Output int64  `json:"output_tokens"`
 			Speed  string `json:"speed"`
+			Split  struct {
+				FiveMinutes *int64 `json:"ephemeral_5m_input_tokens"`
+				OneHour     *int64 `json:"ephemeral_1h_input_tokens"`
+			} `json:"cache_creation"`
 		} `json:"usage"`
 	}
 	if errJSON := json.Unmarshal(envelope.Message, &message); errJSON != nil {
@@ -81,10 +85,12 @@ func parseClaudeImport(envelope transcriptEnvelope) (*importRecord, bool) {
 	if u.Speed == "fast" {
 		tier = TierFast
 	}
+	counters := Counters{Requests: 1, UncachedInput: u.Input, CacheRead: u.Cache, CacheWrite: u.Write, Output: u.Output}
+	counters.CacheWrite5m, counters.CacheWrite1h = splitCacheWrite(u.Write, u.Split.FiveMinutes, u.Split.OneHour)
 	return &importRecord{
 		id: importID("claude", message.ID, envelope.RequestID), at: envelope.Timestamp,
 		provider: "claude", model: message.Model, tier: tier,
-		counters: Counters{Requests: 1, UncachedInput: u.Input, CacheRead: u.Cache, CacheWrite: u.Write, Output: u.Output},
+		counters: counters,
 	}, false
 }
 

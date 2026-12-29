@@ -88,6 +88,9 @@ func run() (exitStatus int) {
 	if len(os.Args) > 1 && os.Args[1] == "usage-import" {
 		return cmd.DoUsageImport(context.Background(), os.Args[2:], DefaultConfigPath)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "usage-reconcile" {
+		return cmd.DoUsageReconcile(context.Background(), os.Args[2:])
+	}
 
 	if len(os.Args) > 1 && os.Args[1] == "discover" {
 		discoverFlags := flag.NewFlagSet("discover", flag.ExitOnError)

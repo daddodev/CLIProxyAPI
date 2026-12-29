@@ -3,6 +3,7 @@ package management
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,6 +84,10 @@ func (h *Handler) usageHistorySnapshot(ctx context.Context, query url.Values, no
 			return nil, &usageFailure{http.StatusBadRequest, "invalid_request", errHistory.Error()}
 		}
 		log.WithError(errHistory).Error("usage history query failed")
+		if health := store.Health(); health.Status != usagehistory.HealthOK {
+			return nil, &usageFailure{http.StatusServiceUnavailable, "history_not_saving",
+				fmt.Sprintf("Usage history storage is failing. %d requests are not saved.", health.BufferedRequests)}
+		}
 		return nil, &usageFailure{http.StatusInternalServerError, "history_failed", "Could not read usage history."}
 	}
 	result.Pricing.Status = status

@@ -67,6 +67,7 @@ func (plugin) HandleUsage(_ context.Context, record coreusage.Record) {
 		Reasoning:     breakdown.Output.ReasoningTokens,
 		Unclassified:  breakdown.UnclassifiedTokens,
 	}
+	counters.CacheWrite5m, counters.CacheWrite1h = splitCacheWrite(counters.CacheWrite, detail.CacheCreation5mTokens, detail.CacheCreation1hTokens)
 	if record.Failed {
 		counters.Failed = 1
 	}
@@ -157,13 +158,15 @@ func Configure(cfg *config.Config) {
 		return
 	}
 	projects = projectLabels(cfg.UsageHistory.Projects)
-	if current != nil && current.Path() == path {
+	fallbackDir := strings.TrimSpace(cfg.UsageHistory.FallbackPath)
+	if current != nil && current.Path() == path && current.fallbackDir == fallbackDir {
 		pricing.SetProxyURL(cfg.ProxyURL)
 		return
 	}
 	if current != nil {
-		if errClose := current.Close(); errClose != nil {
-			log.WithError(errClose).Warn("usage history: close database")
+		// The proxy keeps serving, so time without a recorder counts as missing.
+		if errClose := current.close(false); errClose != nil {
+			log.WithError(errClose).Error("usage history: close database")
 		}
 		current = nil
 	}
@@ -174,7 +177,7 @@ func Configure(cfg *config.Config) {
 	if path == "" {
 		return
 	}
-	store, errOpen := Open(path)
+	store, errOpen := openForService(path, fallbackDir)
 	if errOpen != nil {
 		log.WithError(errOpen).Error("usage history: disabled")
 		return
@@ -192,7 +195,7 @@ func Shutdown() {
 	projects = nil
 	if current != nil {
 		if errClose := current.Close(); errClose != nil {
-			log.WithError(errClose).Warn("usage history: close database")
+			log.WithError(errClose).Error("usage history: close database")
 		}
 		current = nil
 	}
