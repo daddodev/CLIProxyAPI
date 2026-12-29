@@ -84,6 +84,7 @@ func run() (exitStatus int) {
 	log.SetOutput(os.Stderr)
 	log.SetReportCaller(true)
 	log.SetFormatter(&logging.LogFormatter{})
+	applyContainerMemoryLimit("/sys/fs/cgroup", "/proc/self/cgroup")
 
 	if len(os.Args) > 1 && os.Args[1] == "usage-import" {
 		return cmd.DoUsageImport(context.Background(), os.Args[2:], DefaultConfigPath)

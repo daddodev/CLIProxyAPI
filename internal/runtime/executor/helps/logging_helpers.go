@@ -40,6 +40,9 @@ type UpstreamRequestLog struct {
 	Method  string
 	Headers http.Header
 	Body    []byte
+	// BodyShared promises that nobody modifies Body after this call, so a log
+	// may keep a reference to it instead of a copy.
+	BodyShared bool
 	BodyWriter io.WriterTo
 	BodyLen    int
 	Provider   string
@@ -268,6 +271,9 @@ func deferAPIRequestToCapture(capture *logging.DeferredAPICapture, info Upstream
 	}
 	if len(info.Body) == 0 && info.BodyWriter != nil {
 		return capture.RecordRequestRendererFromWriterTo(info.BodyLen, info.BodyWriter, buildRenderer)
+	}
+	if info.BodyShared {
+		return capture.RecordSharedRequestRenderer(info.Body, buildRenderer)
 	}
 	return capture.RecordRequestRenderer(info.Body, buildRenderer)
 }

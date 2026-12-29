@@ -336,15 +336,17 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	fastRequest := isAnthropicUpstreamBase(baseURL) && claudeRequestIsFast(httpReq, bodyForUpstream)
 	authID, authLabel, authType, authValue := claudeAuthLogIdentity(auth)
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
-		Method:    http.MethodPost,
-		Headers:   httpReq.Header.Clone(),
-		Body:      bodyForUpstream,
-		Provider:  e.upstreamRequestLogProvider(),
-		AuthID:    authID,
-		AuthLabel: authLabel,
-		AuthType:  authType,
-		AuthValue: authValue,
+		URL:     url,
+		Method:  http.MethodPost,
+		Headers: httpReq.Header.Clone(),
+		Body:    bodyForUpstream,
+		// The transport reads this body too, so it cannot change any more.
+		BodyShared: true,
+		Provider:   e.upstreamRequestLogProvider(),
+		AuthID:     authID,
+		AuthLabel:  authLabel,
+		AuthType:   authType,
+		AuthValue:  authValue,
 	})
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)

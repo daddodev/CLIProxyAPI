@@ -249,6 +249,21 @@ func (c *DeferredAPICapture) RecordRequestRenderer(body []byte, build func(index
 	return item.asCallback(), bytesUsed, ok
 }
 
+// RecordSharedRequestRenderer is RecordRequestRenderer for a body that nobody
+// modifies any more. It keeps a reference instead of a copy.
+func (c *DeferredAPICapture) RecordSharedRequestRenderer(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemFromSource(false, func(remaining int) ([]byte, bool, bool) {
+		length := min(len(body), remaining)
+		return body[:length:length], len(body) == 0, length < len(body)
+	}, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
 // RecordRequestRendererFromWriterTo captures at most MaxDeferredAPIRequestBodyBytes
 // directly from bodyWriter without materializing the full upstream body.
 func (c *DeferredAPICapture) RecordRequestRendererFromWriterTo(bodyLen int, bodyWriter io.WriterTo, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
