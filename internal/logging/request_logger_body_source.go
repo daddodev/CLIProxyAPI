@@ -66,6 +66,9 @@ func sanitizeTempPrefix(prefix string) string {
 // Reserve claims n bytes of the capture limit before they are written. Cleanup
 // gives them back.
 func (s *FileBodySource) Reserve(n int64) error {
+	if s == nil {
+		return fmt.Errorf("file body source is nil")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.reserveLocked(n)

@@ -108,6 +108,10 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 		if l.currentPart == nil {
 			return
 		}
+		if errReserve := l.source.Reserve(int64(len(data)) + 2); errReserve != nil {
+			log.WithError(errReserve).Debug("dropped a websocket request detail log event")
+			return
+		}
 		if errWrite := writeWebsocketTimelinePart(l.currentPart, data, l.currentPartHasLog); errWrite != nil {
 			log.WithError(errWrite).Warn("failed to write websocket request detail log")
 			return

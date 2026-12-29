@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -35,10 +36,10 @@ const (
 
 // UpstreamRequestLog captures the outbound upstream request details for logging.
 type UpstreamRequestLog struct {
-	URL        string
-	Method     string
-	Headers    http.Header
-	Body       []byte
+	URL     string
+	Method  string
+	Headers http.Header
+	Body    []byte
 	BodyWriter io.WriterTo
 	BodyLen    int
 	Provider   string
@@ -1080,7 +1081,8 @@ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
 		return
 	}
 	if source, ok := apiWebsocketTimelineSource(ginCtx); ok {
-		if errAppend := source.AppendPart(data); errAppend == nil {
+		if errAppend := source.AppendPart(data); errAppend == nil || errors.Is(errAppend, logging.ErrCaptureLimit) {
+			// Memory would only take over the problem the disk limit solves.
 			return
 		} else {
 			log.WithError(errAppend).Warn("failed to append api websocket timeline log part")

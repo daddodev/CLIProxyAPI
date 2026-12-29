@@ -215,7 +215,7 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
 		}
 	}
 	// Captures of live processes are locked, so this can run beside requests.
-	go removeOrphanedCaptures(logsDir)
+	go cleanCaptures(logsDir)
 	return &FileRequestLogger{
 		enabled:           enabled,
 		logsDir:           logsDir,

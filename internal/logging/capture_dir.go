@@ -27,16 +27,20 @@ const (
 	// unlockedCaptureAge is how long a capture without a run directory must be
 	// untouched before it counts as left behind.
 	unlockedCaptureAge = time.Hour
+	// looseBodyAge is the same for the temporary files of streaming request
+	// logs. A request body file is not touched again while its request runs.
+	looseBodyAge = 24 * time.Hour
 )
 
-var errCaptureLimit = errors.New("request captures already use their disk limit")
+// ErrCaptureLimit reports that a capture was dropped to bound disk use.
+var ErrCaptureLimit = errors.New("request captures already use their disk limit")
 
 var captureBytes atomic.Int64
 
 func reserveCaptureBytes(n int64) error {
 	if captureBytes.Add(n) > maxCaptureBytes {
 		captureBytes.Add(-n)
-		return errCaptureLimit
+		return ErrCaptureLimit
 	}
 	return nil
 }
@@ -102,33 +106,48 @@ func (r *captureRun) releaseLocked(logsDir string) error {
 	return r.remove()
 }
 
-// remove deletes the directory and gives up its lock, in this order.
+// remove deletes the directory before it gives up the lock. The lock file goes
+// last, because Windows does not delete open files.
 func (r *captureRun) remove() error {
-	errLockFile := os.Remove(r.lock.Path())
-	if os.IsNotExist(errLockFile) {
-		errLockFile = nil
+	errRemove := errors.Join(os.RemoveAll(r.dir), r.lock.Unlock())
+	if errLockFile := os.Remove(r.lock.Path()); errLockFile != nil && !os.IsNotExist(errLockFile) {
+		errRemove = errors.Join(errRemove, errLockFile)
 	}
-	return errors.Join(os.RemoveAll(r.dir), errLockFile, r.lock.Unlock())
+	return errRemove
+}
+
+// cleanCaptures removes leftovers at startup, and once more when those that
+// looked too recent have aged.
+func cleanCaptures(logsDir string) {
+	if removeOrphanedCaptures(logsDir) {
+		time.Sleep(unlockedCaptureAge)
+		removeOrphanedCaptures(logsDir)
+	}
 }
 
 // removeOrphanedCaptures deletes what processes that ended in the middle of a
-// request left behind. Captures of a live process, this one included, stay.
-func removeOrphanedCaptures(logsDir string) {
+// request left behind. Captures of a live process, this one included, stay. It
+// reports whether it left something because it was too recent to judge.
+func removeOrphanedCaptures(logsDir string) (undecided bool) {
 	entries, errRead := os.ReadDir(logsDir)
 	if errRead != nil {
 		if !os.IsNotExist(errRead) {
 			log.WithError(errRead).Warn("failed to look for leftover request captures")
 		}
-		return
+		return false
 	}
 	removed := 0
 	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
 		path := filepath.Join(logsDir, entry.Name())
 		var errRemove error
 		switch {
+		case !entry.IsDir():
+			loose := strings.HasSuffix(entry.Name(), ".tmp") &&
+				(strings.HasPrefix(entry.Name(), "request-body-") || strings.HasPrefix(entry.Name(), "response-body-"))
+			if info, errInfo := entry.Info(); !loose || errInfo != nil || time.Since(info.ModTime()) < looseBodyAge {
+				continue
+			}
+			errRemove = os.Remove(path)
 		case strings.HasPrefix(entry.Name(), captureRunPrefix):
 			orphan := captureRun{dir: path, lock: flock.New(path + ".lock")}
 			if locked, errLock := orphan.lock.TryLock(); errLock != nil || !locked {
@@ -137,6 +156,7 @@ func removeOrphanedCaptures(logsDir string) {
 			errRemove = orphan.remove()
 		case strings.HasPrefix(entry.Name(), capturePartsPrefix):
 			if info, errInfo := entry.Info(); errInfo != nil || time.Since(info.ModTime()) < unlockedCaptureAge {
+				undecided = true
 				continue
 			}
 			errRemove = os.RemoveAll(path)
@@ -150,6 +170,7 @@ func removeOrphanedCaptures(logsDir string) {
 		removed++
 	}
 	if removed > 0 {
-		log.Infof("removed %d leftover request capture directories", removed)
+		log.Infof("removed %d leftover request captures", removed)
 	}
+	return undecided
 }

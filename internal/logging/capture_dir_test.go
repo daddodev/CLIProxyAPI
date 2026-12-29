@@ -33,10 +33,22 @@ func TestRemoveOrphanedCapturesKeepsLiveOnes(t *testing.T) {
 		}
 	}
 
-	removeOrphanedCaptures(logsDir)
+	for name, modified := range map[string]time.Time{
+		"request-body-old.tmp": time.Now().Add(-2 * looseBodyAge), "response-body-recent.tmp": time.Now(), "main.log": old,
+	} {
+		path := filepath.Join(logsDir, name)
+		if errWrite := errors.Join(os.WriteFile(path, nil, 0o600), os.Chtimes(path, modified, modified)); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+	}
+
+	if !removeOrphanedCaptures(logsDir) {
+		t.Error("the recent capture needs another look later")
+	}
 	for name, want := range map[string]bool{
 		captureRunPrefix + "dead": false, capturePartsPrefix + "body-old": false,
 		capturePartsPrefix + "body-recent": true, "something-else": true,
+		"request-body-old.tmp": false, "response-body-recent.tmp": true, "main.log": true,
 	} {
 		if _, errStat := os.Stat(filepath.Join(logsDir, name)); (errStat == nil) != want {
 			t.Errorf("%s: kept = %v, want %v", name, errStat == nil, want)
@@ -63,7 +75,7 @@ func TestCapturesShareADiskLimit(t *testing.T) {
 	if errReserve := first.Reserve(maxCaptureBytes - captureBytes.Load() - 2); errReserve != nil {
 		t.Fatal(errReserve)
 	}
-	if errAppend := second.AppendBytes([]byte("abc")); !errors.Is(errAppend, errCaptureLimit) {
+	if errAppend := second.AppendBytes([]byte("abc")); !errors.Is(errAppend, ErrCaptureLimit) {
 		t.Fatalf("append beyond the limit: %v", errAppend)
 	}
 	if errAppend := second.AppendBytes([]byte("ab")); errAppend != nil {

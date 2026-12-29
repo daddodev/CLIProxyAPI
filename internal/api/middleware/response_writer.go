@@ -805,7 +805,7 @@ func (w *ResponseWriterWrapper) extractRequestBodyOrWriter(c *gin.Context) ([]by
 	}
 	if errFinish := capture.Finish(); errFinish != nil {
 		log.WithError(errFinish).Warn("failed to read deferred request body capture")
-		return nil, nil
+		return nil, &deferredRequestBodyWriter{statusMarker: "[REQUEST BODY NOT CAPTURED: the log directory is full or cannot be written]"}
 	}
 	statusMarker := capture.statusMarker()
 	if capture.source != nil {
