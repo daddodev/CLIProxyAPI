@@ -298,3 +298,50 @@ func TestSavingNeverDeletesANewerFallbackFile(t *testing.T) {
 		store.saved(store.seal(true)[0])
 	}
 }
+
+func TestHungFallbackWriteDoesNotSlowSaving(t *testing.T) {
+	store := openManualStore(t, filepath.Join(t.TempDir(), "usage.db"), t.TempDir(), &testClock{testHour})
+	mustFlush(t, store)
+	addRequests(store, testHour, 1)
+	if errSpill := store.spill(false); errSpill != nil {
+		t.Fatal(errSpill)
+	}
+	store.spillMu.Lock() // As a write to a hung disk would.
+	begin := time.Now()
+	mustFlush(t, store)
+	if waited := time.Since(begin); waited > closeTimeout/2 {
+		t.Fatalf("saving waited %s for the fallback disk", waited)
+	}
+	store.spillMu.Unlock()
+	addRequests(store, testHour, 1)
+	mustFlush(t, store)
+	if _, errStat := os.Stat(store.spillPath()); !os.IsNotExist(errStat) {
+		t.Fatalf("the next save must remove the obsolete file: %v", errStat)
+	}
+}
+
+func TestReadOnlyFallbackDirectoryIsStillReplayedOnce(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	path, dir := filepath.Join(t.TempDir(), "usage.db"), t.TempDir()
+	clock := &testClock{testHour}
+	first := openManualStore(t, path, dir, clock)
+	mustFlush(t, first)
+	addRequests(first, testHour, 3)
+	if errSpill := first.spill(false); errSpill != nil {
+		t.Fatal(errSpill)
+	}
+	first.closeDatabases()
+	if errChmod := os.Chmod(dir, 0o500); errChmod != nil {
+		t.Fatal(errChmod)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	for range 2 {
+		next := openManualStore(t, path, dir, clock)
+		mustFlush(t, next)
+		if got := hourHistory(t, next, 1).Totals.Requests; got != 3 {
+			t.Fatalf("requests = %d, want 3", got)
+		}
+	}
+}

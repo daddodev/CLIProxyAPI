@@ -202,3 +202,41 @@ func TestGapsAreClippedToTheRange(t *testing.T) {
 		t.Fatalf("gaps = %+v, want only the half hour in range", result.Gaps)
 	}
 }
+
+func TestRunningRecoveryStopsWhenLiveUsageAppears(t *testing.T) {
+	store := openManualStore(t, filepath.Join(t.TempDir(), "usage.db"), "", &testClock{testHour})
+	mustFlush(t, store)
+	from := testHour
+	opts := ImportOptions{From: from, To: testHour.Add(time.Hour)}
+	result := ImportResult{From: &from}
+	batch := func(id string) error {
+		return importBatch(t.Context(), store.db, []importRecord{{
+			id: id, at: testHour.Add(10 * time.Minute), provider: "claude", model: "m", tier: TierStandard, counters: Counters{Requests: 1},
+		}}, opts, true, &result)
+	}
+	if errBatch := batch("first"); errBatch != nil {
+		t.Fatal(errBatch)
+	}
+	// Another process replays its fallback file between two batches.
+	addRequests(store, testHour.Add(10*time.Minute), 5)
+	mustFlush(t, store)
+	if errBatch := batch("second"); errBatch == nil || result.Imported != 1 {
+		t.Fatalf("imported = %d, err = %v", result.Imported, errBatch)
+	}
+}
+
+func TestReadHistoryFollowsALink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	store := openManualStore(t, path, "", &testClock{testHour})
+	mustFlush(t, store)
+	addRequests(store, testHour, 7) // Still only in the write-ahead log.
+	mustFlush(t, store)
+	link := filepath.Join(t.TempDir(), "link.db")
+	if errLink := os.Symlink(path, link); errLink != nil {
+		t.Skip(errLink)
+	}
+	result, errHistory := ReadHistory(t.Context(), link, HistoryQuery{Granularity: GranularityHour, From: testHour, To: testHour.Add(time.Hour)}, nil)
+	if errHistory != nil || result.Totals.Requests != 7 {
+		t.Fatalf("result = %+v, err = %v", result, errHistory)
+	}
+}

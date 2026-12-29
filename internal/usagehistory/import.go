@@ -108,15 +108,14 @@ func readImportCutoff(ctx context.Context, db *sql.DB, now time.Time) (time.Time
 	return before, hasEvents, nil
 }
 
+// rowQuerier is a database or a transaction.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // checkRecoveryPeriod refuses a period with live usage in a bucket that lies
 // entirely inside it. Imported usage is fine: its events are deduplicated.
-func checkRecoveryPeriod(ctx context.Context, db *sql.DB, from, to time.Time) error {
-	if !from.Before(to) || to.After(time.Now()) {
-		return errors.New("the recovery period must have a start and an end, in order and in the past")
-	}
-	if db == nil {
-		return nil
-	}
+func checkRecoveryPeriod(ctx context.Context, db rowQuerier, from, to time.Time) error {
 	var conflict sql.NullInt64
 	if errQuery := db.QueryRowContext(ctx, `SELECT MIN(bucket) FROM (
 		SELECT bucket, 60 AS length, auth_index FROM usage_minute UNION ALL SELECT bucket, 3600, auth_index FROM usage_hour
@@ -209,7 +208,12 @@ func resolveSources(requested []ImportSource) ([]ImportSource, error) {
 
 // openReadOnly opens an existing database without creating or migrating it.
 func openReadOnly(path string) (*sql.DB, error) {
-	absolute, errAbs := filepath.Abs(path)
+	// SQLite keeps its write-ahead log beside the real file, not beside a link.
+	resolved, errResolve := filepath.EvalSymlinks(path)
+	if errResolve != nil {
+		return nil, errResolve
+	}
+	absolute, errAbs := filepath.Abs(resolved)
 	if errAbs != nil {
 		return nil, errAbs
 	}
@@ -220,7 +224,7 @@ func openReadOnly(path string) (*sql.DB, error) {
 	u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
 	// Without a write-ahead log nobody has the database open. SQLite would
 	// create one even to read, which fails or leaves files behind.
-	if _, errStat := os.Stat(path + "-wal"); errors.Is(errStat, os.ErrNotExist) {
+	if _, errStat := os.Stat(absolute + "-wal"); errors.Is(errStat, os.ErrNotExist) {
 		u.RawQuery += "&immutable=1"
 	}
 	return sql.Open("sqlite", u.String())
@@ -278,8 +282,13 @@ func Import(ctx context.Context, databasePath string, opts ImportOptions) (resul
 		before = opts.Before.UTC()
 	}
 	if recovering {
-		if errPeriod := checkRecoveryPeriod(ctx, db, opts.From, opts.To); errPeriod != nil {
-			return result, errPeriod
+		if !opts.From.Before(opts.To) || opts.To.After(time.Now()) {
+			return result, errors.New("the recovery period must have a start and an end, in order and in the past")
+		}
+		if db != nil {
+			if errPeriod := checkRecoveryPeriod(ctx, db, opts.From, opts.To); errPeriod != nil {
+				return result, errPeriod
+			}
 		}
 		from := opts.From.UTC()
 		result.From, before = &from, opts.To.UTC()
@@ -338,6 +347,12 @@ func importBatch(ctx context.Context, db *sql.DB, records []importRecord, opts I
 			return fmt.Errorf("begin usage import: %w", errBegin)
 		}
 		defer func() { _ = tx.Rollback() }()
+		if result.From != nil {
+			// A proxy may have replayed its fallback file since the last batch.
+			if errPeriod := checkRecoveryPeriod(ctx, tx, opts.From, opts.To); errPeriod != nil {
+				return errPeriod
+			}
+		}
 	}
 	var imported, duplicates int64
 	var counters Counters

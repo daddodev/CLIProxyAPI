@@ -511,11 +511,12 @@ func (s *Store) saved(last *batch) {
 	s.savedThrough = last.Through
 	obsolete := s.spillSeq > 0 && last.Seq >= s.spillSeq
 	s.mu.Unlock()
-	if !obsolete {
+	// A fallback write that is still running, or hangs, must not hold up saving.
+	// It removes its own file when it is done, or the next save does.
+	if !obsolete || !s.spillMu.TryLock() {
 		return
 	}
 	if errRemove := within(closeTimeout, func() error {
-		s.spillMu.Lock()
 		defer s.spillMu.Unlock()
 		return s.removeObsoleteSpill()
 	}); errRemove != nil {

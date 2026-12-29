@@ -181,14 +181,19 @@ func (s *Store) replayFile(path string) error {
 	if file.Session == "" || len(file.Batches) == 0 {
 		return errors.New("it has no session or no usage")
 	}
+	removable := true
 	if !strings.HasSuffix(path, claimedSuffix) {
 		// Its process may still run and write a newer file under the same name.
 		// Move this one away, and read it again in case that just happened.
 		claimed := strings.TrimSuffix(path, ".json") + "." + s.session + claimedSuffix
-		if errClaim := os.Rename(path, claimed); errClaim != nil {
-			return errClaim
+		errClaim := os.Rename(path, claimed)
+		if errClaim == nil {
+			return s.replayFile(claimed)
 		}
-		return s.replayFile(claimed)
+		// A read-only directory can still be replayed. The file then has to stay,
+		// and its batch numbers keep the next start from counting it again.
+		log.WithError(errClaim).Warn("usage history: replaying a fallback file that cannot be moved")
+		removable = false
 	}
 	tx, errBegin := s.db.Begin()
 	if errBegin != nil {
@@ -236,5 +241,8 @@ func (s *Store) replayFile(path string) error {
 		return errCommit
 	}
 	log.WithField("requests", requests).Info("usage history: recovered usage from a fallback file")
+	if !removable {
+		return nil
+	}
 	return removeIfExists(path)
 }
