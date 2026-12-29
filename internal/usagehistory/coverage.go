@@ -99,7 +99,7 @@ type Gap struct {
 	Status string    `json:"status"`
 	From   time.Time `json:"from"`
 	To     time.Time `json:"to"`
-	// Requests is the number dropped or recovered, when it is known.
+	// Requests is the number dropped, when it is known.
 	Requests int64 `json:"requests,omitempty"`
 }
 
@@ -114,7 +114,12 @@ type recordedGap struct {
 	requests int64
 }
 
-func beginSession(db *sql.DB, id string, started time.Time) error {
+// execer is a database or a transaction.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func beginSession(db execer, id string, started time.Time) error {
 	_, errInsert := db.Exec(`INSERT OR IGNORE INTO usage_sessions (id, started, seen) VALUES (?, ?, ?)`, id, started.Unix(), started.Unix())
 	return errInsert
 }
@@ -124,7 +129,7 @@ func endSession(db *sql.DB, id string, now time.Time) error {
 	return errUpdate
 }
 
-func recordGap(tx *sql.Tx, kind string, from, to time.Time, requests int64) error {
+func recordGap(tx execer, kind string, from, to time.Time, requests int64) error {
 	_, errInsert := tx.Exec(`INSERT INTO usage_gaps (kind, start, end, requests) VALUES (?, ?, ?, ?)
 		ON CONFLICT (kind, start, end) DO UPDATE SET requests = requests + excluded.requests`, kind, from.Unix(), to.Unix(), requests)
 	return errInsert

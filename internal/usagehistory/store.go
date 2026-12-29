@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -146,8 +147,9 @@ func (c *Counters) add(o Counters) {
 	c.CacheWrite1h += o.CacheWrite1h
 }
 
-// batch is a sealed set of rollups. Its sequence number is stored in the same
-// transaction as its rows, so writing it again never counts it twice.
+// batch is a numbered set of rollups that never changes. Its number is stored in
+// the same transaction as its rows, so neither a retry nor another process that
+// replays the fallback file counts it twice.
 type batch struct {
 	Seq int64
 	// Through is the time up to which this and earlier batches hold all usage.
@@ -177,11 +179,13 @@ type Store struct {
 	writeMu sync.Mutex
 	ready   chan struct{}
 
-	mu       sync.Mutex
-	pending  map[rollupKey]Counters
-	inflight *batch
-	seq      int64
-	lost     lostUsage
+	mu      sync.Mutex
+	pending map[rollupKey]Counters
+	// sealed batches wait to be written, oldest first.
+	sealed     []*batch
+	sealedRows int
+	seq        int64
+	lost       lostUsage
 	// lostTotal counts usage dropped since the store opened.
 	lostTotal    int64
 	savedThrough time.Time
@@ -190,6 +194,8 @@ type Store struct {
 	failureLogAt time.Time
 	spillSeq     int64
 	spillThrough time.Time
+	// spillMu keeps writers of the fallback file apart.
+	spillMu sync.Mutex
 
 	stop      chan struct{}
 	done      chan struct{}
@@ -229,7 +235,7 @@ func openForService(path, fallbackDir string) (*Store, error) {
 }
 
 func newStore(path, fallbackDir string, now func() time.Time) (*Store, error) {
-	db, errOpen := openDatabase(path, "")
+	db, errOpen := openDatabase(path, immediateLock)
 	if errOpen != nil {
 		return nil, errOpen
 	}
@@ -257,6 +263,10 @@ func newStore(path, fallbackDir string, now func() time.Time) (*Store, error) {
 		done:         make(chan struct{}),
 	}, nil
 }
+
+// immediateLock takes the write lock when a transaction starts, so it waits for
+// another process, such as an import, instead of failing at its first write.
+const immediateLock = "&_txlock=immediate"
 
 // openDatabase syncs every commit. With a weaker setting, a commit can succeed
 // and still be lost when the disk fails before the next checkpoint.
@@ -290,7 +300,10 @@ func (s *Store) connect() error {
 	if errPrepare := prepareDatabase(s.db, s.path, s.now()); errPrepare != nil {
 		return errPrepare
 	}
-	s.replayFallback()
+	// A hung fallback disk must not keep the database from being used.
+	if errReplay := within(queryTimeout, func() error { s.replayFallback(); return nil }); errReplay != nil {
+		log.WithError(errReplay).Error("usage history: cannot read the fallback directory")
+	}
 	if errSession := beginSession(s.db, s.session, s.startedAt); errSession != nil {
 		return fmt.Errorf("start usage recording session: %w", errSession)
 	}
@@ -339,8 +352,8 @@ func (s *Store) close(clean bool) error {
 		case <-time.After(closeTimeout):
 			errClose = errNotResponding
 		}
-		if buffered := s.bufferedRequests(); buffered > 0 {
-			if errSpill := s.spill(clean); errSpill != nil {
+		if buffered := s.bufferedRequests(); buffered > 0 || (errClose != nil && s.fallbackDir != "") {
+			if errSpill := within(closeTimeout, func() error { return s.spill(clean) }); errSpill != nil {
 				errClose = errors.Join(errClose, fmt.Errorf("usage history: %d requests lost: %w", buffered, errSpill))
 			} else {
 				log.WithError(errClose).WithField("requests", buffered).Warn("usage history: unsaved usage kept in the fallback file")
@@ -385,7 +398,7 @@ func (s *Store) add(at time.Time, provider, model, authIndex, tier, project stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	existing, ok := s.pending[key]
-	if !ok && len(s.pending) >= maxPending {
+	if !ok && len(s.pending)+s.sealedRows >= maxPending {
 		now := s.now()
 		if s.lost.Requests == 0 {
 			s.lost.From = now
@@ -434,8 +447,8 @@ func (s *Store) finalFlush() {
 	s.finalErr = fmt.Errorf("usage history: final write failed: %w", errFlush)
 }
 
-// flush writes buffered rollups. On failure the batch stays sealed and the
-// next flush retries exactly the same one.
+// flush writes buffered rollups. On failure the sealed batches stay in memory
+// and the next flush retries exactly the same ones.
 func (s *Store) flush() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -444,12 +457,12 @@ func (s *Store) flush() error {
 	errWrite := s.connect()
 	// The second round saves usage that arrived behind a retried batch.
 	for round := 0; errWrite == nil && round < 2; round++ {
-		b := s.seal()
-		if b == nil {
+		batches := s.seal(false)
+		if len(batches) == 0 {
 			break
 		}
-		if errWrite = s.write(b); errWrite == nil {
-			s.saved(b)
+		if errWrite = s.write(batches); errWrite == nil {
+			s.saved(batches[len(batches)-1])
 		}
 	}
 	s.recordOutcome(errWrite)
@@ -467,29 +480,36 @@ func (s *Store) setWriting(since time.Time) {
 	s.mu.Unlock()
 }
 
-// seal returns the batch to write, or nil when nothing is due.
-func (s *Store) seal() *batch {
+// seal returns the batches to write. New usage joins them when none is waiting,
+// or when force asks for all of it.
+func (s *Store) seal(force bool) []*batch {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.inflight != nil {
-		return s.inflight
-	}
 	now := s.now()
-	if len(s.pending) == 0 && s.lost.Requests == 0 && now.Sub(s.savedThrough) < heartbeatInterval {
-		return nil
+	hasUsage := len(s.pending) > 0 || s.lost.Requests > 0
+	due := hasUsage || now.Sub(s.savedThrough) >= heartbeatInterval
+	if (len(s.sealed) == 0 && due) || (force && hasUsage) {
+		s.seq++
+		s.sealed = append(s.sealed, &batch{Seq: s.seq, Through: now, Rows: s.pending, Lost: s.lost})
+		s.sealedRows += len(s.pending)
+		s.pending = make(map[rollupKey]Counters, len(s.pending))
+		s.lost = lostUsage{}
 	}
-	s.seq++
-	s.inflight = &batch{Seq: s.seq, Through: now, Rows: s.pending, Lost: s.lost}
-	s.pending = make(map[rollupKey]Counters, len(s.pending))
-	s.lost = lostUsage{}
-	return s.inflight
+	return slices.Clone(s.sealed)
 }
 
-func (s *Store) saved(b *batch) {
+// saved forgets every batch up to last.
+func (s *Store) saved(last *batch) {
 	s.mu.Lock()
-	s.inflight = nil
-	s.savedThrough = b.Through
-	obsolete := s.spillSeq > 0 && b.Seq >= s.spillSeq
+	s.sealed = slices.DeleteFunc(s.sealed, func(b *batch) bool {
+		if b.Seq > last.Seq {
+			return false
+		}
+		s.sealedRows -= len(b.Rows)
+		return true
+	})
+	s.savedThrough = last.Through
+	obsolete := s.spillSeq > 0 && last.Seq >= s.spillSeq
 	if obsolete {
 		s.spillSeq, s.spillThrough = 0, time.Time{}
 	}
@@ -530,22 +550,24 @@ func (s *Store) bufferedRequestsLocked() int64 {
 	for _, c := range s.pending {
 		requests += c.Requests
 	}
-	if s.inflight != nil {
-		for _, c := range s.inflight.Rows {
+	for _, b := range s.sealed {
+		for _, c := range b.Rows {
 			requests += c.Requests
 		}
 	}
 	return requests
 }
 
-func (s *Store) write(b *batch) error {
+func (s *Store) write(batches []*batch) error {
 	tx, errBegin := s.db.Begin()
 	if errBegin != nil {
 		return errBegin
 	}
 	defer func() { _ = tx.Rollback() }()
-	if errApply := applyBatch(tx, s.session, b); errApply != nil {
-		return errApply
+	for _, b := range batches {
+		if errApply := applyBatch(tx, s.session, b); errApply != nil {
+			return errApply
+		}
 	}
 	return tx.Commit()
 }
@@ -587,6 +609,8 @@ func (s *Store) compact() {
 	if !s.connected() {
 		return
 	}
+	s.setWriting(s.now())
+	defer s.setWriting(time.Time{})
 	cutoff := s.now().UTC().Add(-minuteRetention).Truncate(time.Hour).Unix()
 	tx, errBegin := s.db.Begin()
 	if errBegin != nil {
@@ -741,10 +765,7 @@ func (s *Store) loadSnapshot(ctx context.Context, from, to time.Time, breakdown 
 func (s *Store) bufferedBatches() []*batch {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var batches []*batch
-	if s.inflight != nil {
-		batches = append(batches, s.inflight)
-	}
+	batches := slices.Clone(s.sealed)
 	if len(s.pending) > 0 || s.lost.Requests > 0 {
 		batches = append(batches, &batch{Seq: s.seq + 1, Through: s.now(), Rows: maps.Clone(s.pending), Lost: s.lost})
 	}

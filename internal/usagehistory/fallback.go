@@ -12,18 +12,21 @@ import (
 )
 
 const (
-	spillInterval = 15 * time.Second
-	closeTimeout  = 5 * time.Second
+	spillInterval = 30 * time.Second
+	// closeTimeout bounds each disk step of a shutdown.
+	closeTimeout = 5 * time.Second
 )
 
 // spillFile holds the unsaved batches of one recording session. It belongs on
 // a different disk than the database.
 type spillFile struct {
-	Database  string       `json:"database"`
-	Session   string       `json:"session"`
-	StartedAt time.Time    `json:"started_at"`
-	Clean     bool         `json:"clean"`
-	Batches   []spillBatch `json:"batches"`
+	Database  string    `json:"database"`
+	Session   string    `json:"session"`
+	StartedAt time.Time `json:"started_at"`
+	Clean     bool      `json:"clean"`
+	// Through is the time up to which the database and this file hold all usage.
+	Through time.Time    `json:"through"`
+	Batches []spillBatch `json:"batches"`
 }
 
 type spillBatch struct {
@@ -67,9 +70,10 @@ func (s *Store) spill(clean bool) error {
 	if s.fallbackDir == "" {
 		return errors.New("no fallback directory is configured")
 	}
-	file := spillFile{Database: s.path, Session: s.session, StartedAt: s.startedAt, Clean: clean}
-	through := s.now()
-	for _, b := range s.bufferedBatches() {
+	s.spillMu.Lock()
+	defer s.spillMu.Unlock()
+	file := spillFile{Database: s.path, Session: s.session, StartedAt: s.startedAt, Clean: clean, Through: s.now()}
+	for _, b := range s.seal(true) {
 		out := spillBatch{Seq: b.Seq, Through: b.Through, Lost: b.Lost, Rows: make([]spillRows, 0, len(b.Rows))}
 		for key, counters := range b.Rows {
 			out.Rows = append(out.Rows, spillRows{key, counters})
@@ -89,9 +93,17 @@ func (s *Store) spill(clean bool) error {
 	if errWrite := writeFileSynced(s.spillPath(), data); errWrite != nil {
 		return fmt.Errorf("write fallback file: %w", errWrite)
 	}
+	last := file.Batches[len(file.Batches)-1].Seq
 	s.mu.Lock()
-	s.spillSeq, s.spillThrough = file.Batches[len(file.Batches)-1].Seq, through
+	// The writer may have caught up in the meantime.
+	obsolete := len(s.sealed) == 0 || s.sealed[0].Seq > last
+	if !obsolete {
+		s.spillSeq, s.spillThrough = last, file.Through
+	}
 	s.mu.Unlock()
+	if obsolete {
+		s.removeSpill()
+	}
 	return nil
 }
 
@@ -114,7 +126,8 @@ func writeFileSynced(path string, data []byte) error {
 // removeSpill deletes a fallback file whose batches are all saved. A file that
 // survives is harmless: its batch numbers are already in the database.
 func (s *Store) removeSpill() {
-	if errRemove := os.Remove(s.spillPath()); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+	errRemove := within(closeTimeout, func() error { return os.Remove(s.spillPath()) })
+	if errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
 		log.WithError(errRemove).Warn("usage history: remove fallback file")
 	}
 }
@@ -150,19 +163,29 @@ func (s *Store) replayFile(path string) error {
 		return errJSON
 	}
 	if file.Database != s.path {
-		return nil
+		return fmt.Errorf("it belongs to the database %s", file.Database)
 	}
-	if file.Session == "" {
-		return errors.New("fallback file has no session")
-	}
-	if errSession := beginSession(s.db, file.Session, file.StartedAt); errSession != nil {
-		return errSession
+	if file.Session == "" || len(file.Batches) == 0 {
+		return errors.New("it has no session or no usage")
 	}
 	tx, errBegin := s.db.Begin()
 	if errBegin != nil {
 		return errBegin
 	}
 	defer func() { _ = tx.Rollback() }()
+	if errSession := beginSession(tx, file.Session, file.StartedAt); errSession != nil {
+		return errSession
+	}
+	// Transcripts may already have supplied the same requests, and rollups
+	// cannot tell. Keep the file for a decision by hand.
+	var recovered bool
+	if errCheck := tx.QueryRow(`SELECT seq < ? AND EXISTS (SELECT 1 FROM usage_gaps WHERE kind = ? AND start <= ? AND end > seen)
+		FROM usage_sessions WHERE id = ?`, file.Batches[len(file.Batches)-1].Seq, gapRecovered, file.Through.Unix(), file.Session).Scan(&recovered); errCheck != nil {
+		return errCheck
+	}
+	if recovered {
+		return errors.Join(errors.New("its period was already recovered from transcripts; kept as "+filepath.Base(path)+".skipped"), os.Rename(path, path+".skipped"))
+	}
 	var requests int64
 	for _, saved := range file.Batches {
 		b := batch{Seq: saved.Seq, Through: saved.Through, Lost: saved.Lost, Rows: make(map[rollupKey]Counters, len(saved.Rows))}
@@ -174,10 +197,8 @@ func (s *Store) replayFile(path string) error {
 			return errApply
 		}
 	}
-	if file.Clean {
-		if _, errClean := tx.Exec(`UPDATE usage_sessions SET clean = 1 WHERE id = ?`, file.Session); errClean != nil {
-			return errClean
-		}
+	if _, errSeen := tx.Exec(`UPDATE usage_sessions SET seen = MAX(seen, ?), clean = MAX(clean, ?) WHERE id = ?`, file.Through.Unix(), file.Clean, file.Session); errSeen != nil {
+		return errSeen
 	}
 	if errCommit := tx.Commit(); errCommit != nil {
 		return errCommit

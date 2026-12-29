@@ -127,3 +127,78 @@ func TestReconcileReportsHoursByModel(t *testing.T) {
 		t.Fatalf("unexpected totals: %+v", result)
 	}
 }
+
+func TestInterruptedRecoveryStaysMissing(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "usage.db")
+	clock := &testClock{testHour}
+	first := openManualStore(t, path, "", clock)
+	mustFlush(t, first)
+	first.closeDatabases()
+	clock.at = testHour.Add(3 * time.Hour)
+	store := openManualStore(t, path, "", clock)
+	mustFlush(t, store)
+	var lines []string
+	for i := range importBatchSize {
+		lines = append(lines, claudeSplitLine(fmt.Sprintf("a%d", i), testHour.Add(5*time.Minute), 0, 50))
+	}
+	writeTranscript(t, root, "claude/a.jsonl", lines...)
+	writeTranscript(t, root, "claude/b.jsonl", claudeSplitLine("late", testHour.Add(2*time.Hour), 0, 50))
+	opts := ImportOptions{Sources: []ImportSource{{"claude", filepath.Join(root, "claude")}}, From: testHour, To: testHour.Add(3 * time.Hour)}
+	if _, errTrigger := store.db.Exec(fmt.Sprintf(`CREATE TRIGGER interrupt BEFORE INSERT ON usage_minute WHEN NEW.bucket >= %d
+		BEGIN SELECT RAISE(ABORT, 'interrupted'); END`, testHour.Add(2*time.Hour).Unix())); errTrigger != nil {
+		t.Fatal(errTrigger)
+	}
+	// The history is more than a week old on some clocks, so cover both tables.
+	if _, errTrigger := store.db.Exec(fmt.Sprintf(`CREATE TRIGGER interrupt_hour BEFORE INSERT ON usage_hour WHEN NEW.bucket >= %d
+		BEGIN SELECT RAISE(ABORT, 'interrupted'); END`, testHour.Add(2*time.Hour).Unix())); errTrigger != nil {
+		t.Fatal(errTrigger)
+	}
+	if result, errImport := Import(context.Background(), path, opts); errImport == nil || result.Imported != importBatchSize {
+		t.Fatalf("import = %+v, err = %v", result, errImport)
+	}
+	if got := coverageStatus(hourHistory(t, store, 3).Buckets[1]); got != CoverageMissing {
+		t.Fatalf("coverage after an interrupted recovery = %q", got)
+	}
+	execSQL(t, store, `DROP TRIGGER interrupt`)
+	execSQL(t, store, `DROP TRIGGER interrupt_hour`)
+	if result, errImport := Import(context.Background(), path, opts); errImport != nil || result.Imported != 1 {
+		t.Fatalf("import = %+v, err = %v", result, errImport)
+	}
+	result := hourHistory(t, store, 3)
+	if result.Totals.Requests != importBatchSize+1 || coverageStatus(result.Buckets[1]) != CoverageRecovered {
+		t.Fatalf("requests = %d, coverage = %+v", result.Totals.Requests, result.Buckets[1].Coverage)
+	}
+}
+
+func TestReconcileReportsASmallLostHour(t *testing.T) {
+	root := t.TempDir()
+	store := openManualStore(t, filepath.Join(root, "usage.db"), "", &testClock{testHour})
+	mustFlush(t, store)
+	addRequests(store, testHour, 200) // Other clients leave a large surplus.
+	mustFlush(t, store)
+	source := writeTranscript(t, root, "a.jsonl", claudeSplitLine("one", testHour.Add(80*time.Minute), 0, 50), claudeSplitLine("two", testHour.Add(81*time.Minute), 0, 50))
+	result, errReconcile := Reconcile(t.Context(), hourHistory(t, store, 2), []ImportSource{{"claude", source}}, testRates(), 0.05)
+	if errReconcile != nil || result.Short != 1 {
+		t.Fatalf("result = %+v, err = %v", result, errReconcile)
+	}
+}
+
+func TestGapsAreClippedToTheRange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	clock := &testClock{testHour}
+	first := openManualStore(t, path, "", clock)
+	mustFlush(t, first)
+	first.closeDatabases()
+	clock.at = testHour.Add(15*time.Hour + 30*time.Minute)
+	second := openManualStore(t, path, "", clock)
+	mustFlush(t, second)
+	from := testHour.Add(15 * time.Hour)
+	result, errHistory := second.History(t.Context(), HistoryQuery{Granularity: GranularityHour, From: from, To: from.Add(time.Hour)}, nil)
+	if errHistory != nil {
+		t.Fatal(errHistory)
+	}
+	if len(result.Gaps) != 1 || !result.Gaps[0].From.Equal(from) || !result.Gaps[0].To.Equal(clock.at) {
+		t.Fatalf("gaps = %+v, want only the half hour in range", result.Gaps)
+	}
+}

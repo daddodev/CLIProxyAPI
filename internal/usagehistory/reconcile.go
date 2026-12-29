@@ -3,6 +3,7 @@ package usagehistory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,7 +46,14 @@ type ReconcileRow struct {
 	Verdict     string      `json:"verdict"`
 	// Coverage repeats what the history itself knows about the hour.
 	Coverage string `json:"coverage,omitempty"`
+
+	// early counts transcript tokens answered so soon after the hour began that
+	// the history may hold them in the hour before.
+	early int64
 }
+
+// maxStraddle is how long a request may run across the start of an hour.
+const maxStraddle = 10 * time.Minute
 
 // ReconcileResult lists the comparison and its totals.
 type ReconcileResult struct {
@@ -70,17 +78,17 @@ func ReadHistory(ctx context.Context, path string, q HistoryQuery, rates RateTab
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	private := filepath.Join(dir, "usage.db")
-	for _, suffix := range []string{"", "-wal"} {
-		data, errRead := os.ReadFile(path + suffix)
-		if suffix != "" && errors.Is(errRead, os.ErrNotExist) {
-			continue
-		}
-		if errRead != nil {
-			return nil, errRead
-		}
-		if errWrite := os.WriteFile(private+suffix, data, 0o600); errWrite != nil {
-			return nil, errWrite
-		}
+	if _, errStat := os.Stat(path); errStat != nil {
+		return nil, errStat
+	}
+	source, errOpen := openReadOnly(path)
+	if errOpen != nil {
+		return nil, errOpen
+	}
+	// SQLite takes the copy itself, so a running proxy cannot make it inconsistent.
+	_, errCopy := source.ExecContext(ctx, `VACUUM INTO ?`, private)
+	if errCopy = errors.Join(errCopy, source.Close()); errCopy != nil {
+		return nil, fmt.Errorf("copy usage history: %w", errCopy)
 	}
 	store, errStore := newStore(private, "", time.Now)
 	if errStore != nil {
@@ -96,8 +104,8 @@ func ReadHistory(ctx context.Context, path string, q HistoryQuery, rates RateTab
 
 // Reconcile compares hourly history with local transcripts. An hour is short
 // when the history lacks more than tolerance of the transcript tokens. History
-// files a request under its start and transcripts under its answer, so up to
-// three requests may sit in the previous hour instead.
+// files a request under its start and transcripts under its answer, so answers
+// from the first minutes of an hour may sit in the previous hour instead.
 func Reconcile(ctx context.Context, history *HistoryResult, requested []ImportSource, rates RateTable, tolerance float64) (*ReconcileResult, error) {
 	sources, errSources := resolveSources(requested)
 	if errSources != nil {
@@ -136,8 +144,13 @@ func Reconcile(ctx context.Context, history *HistoryResult, requested []ImportSo
 		seen[record.id] = struct{}{}
 		c := record.counters
 		cost, _ := rates.Cost(record.model, record.tier, c)
-		row(bucketStart(record.at, GranularityHour, history.From.Location()), record.model).Transcripts.add(
-			UsageTotals{1, c.UncachedInput + c.CacheRead + c.CacheWrite + c.Output, c.CacheWrite1h, cost.Total()})
+		hour := bucketStart(record.at, GranularityHour, history.From.Location())
+		totals := UsageTotals{1, c.UncachedInput + c.CacheRead + c.CacheWrite + c.Output, c.CacheWrite1h, cost.Total()}
+		r := row(hour, record.model)
+		r.Transcripts.add(totals)
+		if record.at.Sub(hour) < maxStraddle {
+			r.early += totals.Tokens
+		}
 		return nil
 	})
 	if errScan != nil {
@@ -154,8 +167,12 @@ func Reconcile(ctx context.Context, history *HistoryResult, requested []ImportSo
 		r.Coverage = coverage[key.hour]
 		allowed := tolerance * float64(r.Transcripts.Tokens)
 		missing := float64(r.Transcripts.Tokens - r.History.Tokens)
+		var straddling float64
+		if r.Coverage != CoverageMissing && r.Coverage != CoverageUnsaved {
+			straddling = min(surplus(reconcileKey{key.hour - 3600, key.model}), float64(r.early))
+		}
 		switch {
-		case missing > allowed+min(surplus(reconcileKey{key.hour - 3600, key.model}), 3*float64(r.Transcripts.Tokens)/float64(max(1, r.Transcripts.Requests))):
+		case missing > allowed+straddling:
 			r.Verdict = ReconcileShort
 			result.Short++
 		case -missing > allowed:

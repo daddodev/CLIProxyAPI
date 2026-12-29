@@ -116,7 +116,7 @@ func TestRetryAfterUnreportedCommitDoesNotCountTwice(t *testing.T) {
 	mustFlush(t, store)
 	addRequests(store, testHour, 3)
 	// The commit reaches the disk, but the writer never learns about it.
-	if errWrite := store.write(store.seal()); errWrite != nil {
+	if errWrite := store.write(store.seal(false)); errWrite != nil {
 		t.Fatal(errWrite)
 	}
 	if got := hourHistory(t, store, 1).Totals.Requests; got != 3 {

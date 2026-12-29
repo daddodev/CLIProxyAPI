@@ -250,7 +250,7 @@ func Import(ctx context.Context, databasePath string, opts ImportOptions) (resul
 		}
 	} else {
 		var errOpen error
-		db, errOpen = openDatabase(databasePath, "")
+		db, errOpen = openDatabase(databasePath, immediateLock)
 		if errOpen != nil {
 			return result, errOpen
 		}
@@ -312,7 +312,16 @@ func Import(ctx context.Context, databasePath string, opts ImportOptions) (resul
 	if errScan != nil {
 		return result, errScan
 	}
-	return result, flush()
+	if errFlush := flush(); errFlush != nil {
+		return result, errFlush
+	}
+	// Only a complete recovery closes the gap. An interrupted one stays missing.
+	if recovering && !opts.DryRun && len(seen) > 0 {
+		if errGap := recordGap(db, gapRecovered, opts.From, opts.To, 0); errGap != nil {
+			return result, fmt.Errorf("mark recovered period: %w", errGap)
+		}
+	}
+	return result, nil
 }
 
 func importBatch(ctx context.Context, db *sql.DB, records []importRecord, opts ImportOptions, hasEvents bool, result *ImportResult) error {
@@ -370,11 +379,6 @@ func importBatch(ctx context.Context, db *sql.DB, records []importRecord, opts I
 		counters.add(record.counters)
 	}
 	if tx != nil {
-		if result.From != nil {
-			if errGap := recordGap(tx, gapRecovered, opts.From, opts.To, imported); errGap != nil {
-				return fmt.Errorf("mark recovered period: %w", errGap)
-			}
-		}
 		if errCommit := tx.Commit(); errCommit != nil {
 			return fmt.Errorf("commit usage import: %w", errCommit)
 		}

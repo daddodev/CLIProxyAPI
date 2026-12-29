@@ -270,7 +270,6 @@ type Pricing struct {
 // NewPricing loads the cached table and starts the refresh loop.
 func NewPricing(cachePath, proxyURL string) *Pricing {
 	p := &Pricing{cachePath: cachePath, proxyURL: proxyURL, stop: make(chan struct{})}
-	p.loadCache()
 	go p.run()
 	return p
 }
@@ -349,6 +348,8 @@ func (p *Pricing) loadCache() {
 }
 
 func (p *Pricing) run() {
+	// The cache shares the database's disk, which must not hold up the caller.
+	p.loadCache()
 	for {
 		p.mu.RLock()
 		age := time.Since(p.updatedAt)
