@@ -500,3 +500,33 @@ test("an account without a 5h limit is available without adding to the percentag
     assert.match(cell(unverified), /70%<\/b> left[^]*30% used · capacity unknown/)
     assert.match(gauge(five, pro(), unverified), /of 100% Pro[^]*1 of 2 included/)
 })
+
+test("a gap in the data never looks like an hour without use", () => {
+    const context = vm.createContext({
+        nf: new Intl.NumberFormat("en"), fmtTok: String, fmtUsd: (n) => `$${n.toFixed(2)}`, absShort: (iso) => iso.slice(11, 16),
+    })
+    vm.runInContext(section("const $ =", "const round =") + section("// ---------- Data coverage", "class Chart {") + ";this.hatched = coverageHatched", context)
+    const { coverageNote, coverageNoticesHtml, costRangeNote, hatched } = context
+
+    assert.equal(coverageNote(undefined, true), "")
+    assert.match(coverageNote({ status: "missing", seconds: 3000 }, true), /missing: not recorded for 50 min/)
+    assert.match(coverageNote({ status: "recovered", seconds: 60 }), /other clients/)
+    assert.equal(coverageNote({ status: "offline", seconds: 12 }), "")
+    assert.match(coverageNote({ status: "untracked", seconds: 3600 }, true), /may be missing/)
+    assert.equal(coverageNote({ status: "untracked", seconds: 3600 }, false), "")
+    assert.ok(hatched({ status: "missing" }) && hatched({ status: "unsaved" }) && !hatched({ status: "offline" }) && !hatched(undefined))
+
+    assert.equal(coverageNoticesHtml({ health: { status: "ok" }, gaps: [{ status: "offline" }] }), "")
+    const failing = coverageNoticesHtml({
+        health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 1950, error: "<readonly>" },
+        gaps: [{ status: "missing", from: "2026-12-28T08:10:00Z", to: "2026-12-28T23:40:00Z" }, { status: "missing", from: "2026-12-29T01:00:00Z", to: "2026-12-29T01:05:00Z" }],
+    })
+    assert.match(failing, /not been saved since 08:10. 1,950 requests are only in memory/)
+    assert.match(failing, /&lt;readonly&gt;/)
+    assert.match(failing, /missing for 15 h 35 min in this range, in 2 periods. The longest is 08:10 to 23:40/)
+    assert.match(coverageNoticesHtml({ health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 2, fallback_through: "x" } }), /2 requests are kept in the fallback file/)
+    assert.match(coverageNoticesHtml({ health: { status: "not_saving", saved_through: "2026-12-28T08:10:00Z", buffered_requests: 0 } }), /New usage will be kept in memory/)
+
+    assert.equal(costRangeNote({ cost_usd: 5, cost_max_usd: 5, assumed_cache_write_tokens: 0 }), "")
+    assert.equal(costRangeNote({ cost_usd: 5, cost_max_usd: 8, assumed_cache_write_tokens: 100 }), "up to $8.00: 100 cache-write tokens have no recorded lifetime")
+})

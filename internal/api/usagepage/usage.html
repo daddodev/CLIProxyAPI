@@ -424,6 +424,8 @@ body.is-dragging * { cursor: grabbing !important }
     animation: grow 0.6s var(--ease) var(--d, 0ms) both;
 }
 .bar-r.partial { opacity: 0.62 }
+.cov { fill: url(#cov-hatch); pointer-events: none }
+#cov-hatch path { stroke: var(--warn); stroke-width: 1.5; opacity: 0.45 }
 @keyframes grow { from { transform: scaleY(0) } }
 @keyframes fade { from { opacity: 0 } }
 .chart-empty { position: absolute; inset: 0 0 26px 52px; display: grid; place-items: center; font: 12px var(--mono); color: var(--faint); pointer-events: none }
@@ -454,7 +456,7 @@ body.is-dragging * { cursor: grabbing !important }
 .tip-r span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .tip-r b { font-weight: 560; font-variant-numeric: tabular-nums }
 .tip-t { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--line); font-weight: 650 }
-.tip-n { margin-top: 4px; font: 11px var(--mono); color: var(--warn) }
+.tip-n { max-width: 245px; margin-top: 4px; font: 11px var(--mono); color: var(--warn) }
 .sk { border-radius: 8px; background: linear-gradient(90deg, var(--surface-2) 30%, #e4e4e7 50%, var(--surface-2) 70%); background-size: 300% 100%; animation: shimmer 1.6s linear infinite }
 @keyframes shimmer { from { background-position: 100% 0 } to { background-position: 0 0 } }
 
@@ -2241,7 +2243,8 @@ function deriveChart(h, metric) {
             vals[k] = (vals[k] || 0) + (Number(metric === "tokens" ? s.total_tokens : s.cost_usd) || 0)
         }
         const total = Object.values(vals).reduce((a, v) => a + v, 0)
-        return { t: +start, start, end, vals, total, unpriced, partial: +end > now }
+        const extra = metric === "cost" ? (b.series || []).reduce((a, s) => a + (hidden.has(seriesKey(s)) || s.priced === false ? 0 : Math.max(0, (s.cost_max_usd || 0) - s.cost_usd)), 0) : 0
+        return { t: +start, start, end, vals, total, unpriced, extra, coverage: b.coverage, partial: +end > now }
     })
     return { gran, range: RANGES[state.historyFor].label, keys, buckets, metric, fmt: metric === "tokens" ? fmtTok : fmtUsd, axis: metric === "tokens" ? fmtTok : fmtUsdAxis }
 }
@@ -2288,6 +2291,54 @@ function bucketTitle(gran, b) {
     if (gran === "hour") return `${fWeekDayShort.format(b.start)} · ${fTime.format(b.start)}–${fTime.format(b.end)}`
     if (gran === "day") return fWeekDayLong.format(b.start)
     return fMonthYearLong.format(b.start)
+}
+
+// ---------- Data coverage ----------
+
+function fmtSpan(seconds) {
+    const m = Math.round(seconds / 60)
+    if (m < 1) return `${Math.round(seconds)} s`
+    if (m < 60) return `${m} min`
+    const h = Math.floor(m / 60)
+    return h < 48 ? `${h} h${m % 60 ? ` ${m % 60} min` : ""}` : `${Math.round(h / 24)} days`
+}
+
+// A restart takes seconds, so short offline time is not worth a note.
+function coverageNote(c, empty) {
+    if (!c) return ""
+    if (c.status === "missing") return `Usage may be missing: not recorded for ${fmtSpan(c.seconds)}`
+    if (c.status === "unsaved") return "Includes usage that is not saved to disk"
+    if (c.status === "recovered") return "Filled in from local transcripts; usage by other clients is missing"
+    if (c.status === "offline") return c.seconds >= 60 ? `Recorder was off for ${fmtSpan(c.seconds)}` : ""
+    return empty ? "Gaps were not tracked yet, so usage may be missing" : ""
+}
+
+const coverageHatched = (c) => c?.status === "missing" || c?.status === "unsaved"
+
+function coverageNoticesHtml(h) {
+    const out = []
+    const health = h?.health
+    if (health?.status === "not_saving") {
+        const held = !health.buffered_requests ? "New usage will be kept in memory."
+            : `${nf.format(health.buffered_requests)} requests are ${health.fallback_through ? "kept in the fallback file" : "only in memory and will be lost if the proxy stops"}.`
+        out.push(`<div class="notice bad" role="alert" data-key="unsaved"><span>Usage has not been saved since ${esc(absShort(health.saved_through))}. ${esc(held)}${health.error ? ` <span class="muted">${esc(health.error)}</span>` : ""}</span></div>`)
+    }
+    if (health?.lost_requests > 0) out.push(`<div class="notice bad" data-key="dropped"><span>${esc(nf.format(health.lost_requests))} requests were dropped because the buffer was full.</span></div>`)
+    const missing = (h?.gaps || []).filter((g) => g.status === "missing")
+    if (missing.length) {
+        const length = (g) => (new Date(g.to) - new Date(g.from)) / 1000
+        const longest = missing.reduce((a, g) => (length(g) > length(a) ? g : a))
+        const total = missing.reduce((a, g) => a + length(g), 0)
+        out.push(`<div class="notice" data-key="missing"><span>Usage may be missing for ${esc(fmtSpan(total))} in this range${missing.length > 1 ? `, in ${missing.length} periods. The longest is` : ":"} ${esc(absShort(longest.from))} to ${esc(absShort(longest.to))}. Totals can be too low.</span></div>`)
+    }
+    return out.join("")
+}
+
+// Cache writes with an unknown lifetime are priced at the 5-minute rate, the lowest it can be.
+function costRangeNote(e) {
+    if (!(e?.assumed_cache_write_tokens > 0)) return ""
+    const max = e.cost_max_usd > e.cost_usd ? `up to ${fmtUsd(e.cost_max_usd)}: ` : ""
+    return `${max}${fmtTok(e.assumed_cache_write_tokens)} cache-write tokens have no recorded lifetime`
 }
 
 class Chart {
@@ -2356,8 +2407,10 @@ class Chart {
         }
         const delayStep = reducedMotion.matches ? 0 : Math.min(8, 420 / n)
         let bars = ""
+        let cov = ""
         d.buckets.forEach((b, i) => {
             let cum = 0
+            if (coverageHatched(b.coverage)) cov += `<rect class="cov" data-key="cov${b.t}" x="${round(m.l + i * band, 2)}" y="${m.t}" width="${round(band, 2)}" height="${ph}"/>`
             const x = round(m.l + i * band + (band - bw) / 2, 2)
             for (const k of d.keys) {
                 const v = b.vals[k.key] || 0
@@ -2375,7 +2428,7 @@ class Chart {
         const total = d.buckets.reduce((a, b) => a + b.total, 0)
         const peak = d.buckets.reduce((a, b) => (b.total > a.total ? b : a), d.buckets[0] || { total: 0 })
         const aria = `${this.label}, ${d.range.toLowerCase()} by ${d.gran}. Total ${d.fmt(total)}${peak?.total ? `, peak ${d.fmt(peak.total)} at ${bucketTitle(d.gran, peak)}` : ""}.`
-        patch(this.svgEl, `<svg data-key="svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(aria)}"><g>${grid}</g><g>${bars}</g><g>${xl}</g></svg>${total ? "" : `<div class="chart-empty" data-key="empty">No activity in this range</div>`}`)
+        patch(this.svgEl, `<svg data-key="svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(aria)}"><defs><pattern id="cov-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><path d="M0 0V7"/></pattern></defs><g>${grid}</g><g>${cov}</g><g>${bars}</g><g>${xl}</g></svg>${total ? "" : `<div class="chart-empty" data-key="empty">${d.buckets.some((b) => b.coverage) ? "No data" : "No activity"} in this range</div>`}`)
         this.el.setAttribute("aria-label", `${this.label} chart. Use left and right arrow keys to inspect buckets.`)
         this.layout = { m, W, H, pw, ph, band, n }
         if (state.hover) this.showHover(state.hover.idx, state.hover.src === this.name)
@@ -2429,7 +2482,7 @@ class Chart {
     tipText(idx) {
         const { b, rows } = this.tipRows(idx)
         const d = this.data
-        return `${bucketTitle(d.gran, b)}: ${rows.map((r) => `${r.label} ${d.fmt(r.v)}`).join(", ") || "no activity"}. Total ${d.fmt(b.total)}.`
+        return `${bucketTitle(d.gran, b)}: ${rows.map((r) => `${r.label} ${d.fmt(r.v)}`).join(", ") || (b.coverage ? "no data" : "no activity")}. Total ${d.fmt(b.total)}. ${coverageNote(b.coverage, !b.total)}`
     }
 
     showHover(idx, withTip) {
@@ -2448,10 +2501,12 @@ class Chart {
         const shown = rows.slice(0, 8)
         const more = rows.length - shown.length
         this.tip.innerHTML = `<div class="tip-h">${esc(bucketTitle(d.gran, b))}${b.partial ? "<span>in progress</span>" : ""}</div>
-            ${shown.map((r) => `<div class="tip-r" style="--c:${r.color}"><i></i><span>${esc(r.label)}</span><b>${esc(d.fmt(r.v))}</b></div>`).join("") || `<div class="tip-r"><i style="background:none"></i><span class="muted">No activity</span><b></b></div>`}
+            ${shown.map((r) => `<div class="tip-r" style="--c:${r.color}"><i></i><span>${esc(r.label)}</span><b>${esc(d.fmt(r.v))}</b></div>`).join("") || `<div class="tip-r"><i style="background:none"></i><span class="muted">${b.coverage ? "No data" : "No activity"}</span><b></b></div>`}
             ${more > 0 ? `<div class="tip-r"><i style="background:none"></i><span class="muted">+${more} more</span><b></b></div>` : ""}
             <div class="tip-r tip-t"><i style="background:none"></i><span>Total</span><b>${esc(d.fmt(b.total))}</b></div>
-            ${d.metric === "cost" && b.unpriced > 0 ? `<div class="tip-n">${esc(fmtTok(b.unpriced))} unpriced tokens excluded</div>` : ""}`
+            ${d.metric === "cost" && b.unpriced > 0 ? `<div class="tip-n">${esc(fmtTok(b.unpriced))} unpriced tokens excluded</div>` : ""}
+            ${b.extra >= 0.005 ? `<div class="tip-n">Up to ${esc(fmtUsd(b.total + b.extra))}: some cache writes have no recorded lifetime</div>` : ""}
+            ${coverageNote(b.coverage, !b.total) ? `<div class="tip-n">${esc(coverageNote(b.coverage, !b.total))}</div>` : ""}`
         this.tip.hidden = false
         const tw = this.tip.offsetWidth
         let left = x + 14
@@ -2532,7 +2587,7 @@ function renderActivity() {
     const h = state.history
     const range = state.prefs.range
     $("#range-desc").textContent = rangeDesc(range, h && state.historyFor === range ? h.from : historyRange(range).from)
-    patch($("#history-notice"), state.historyErr ? `<div class="notice${h ? "" : " bad"}">${h ? `Couldn't refresh activity: ${esc(state.historyErr)}. Showing the last data.` : `Couldn't load activity: ${esc(state.historyErr)}`}</div>` : "")
+    patch($("#history-notice"), state.historyErr ? `<div class="notice${h ? "" : " bad"}">${h ? `Couldn't refresh activity: ${esc(state.historyErr)}. Showing the last data.` : `Couldn't load activity: ${esc(state.historyErr)}`}</div>` : coverageNoticesHtml(h))
     renderBreakdown()
     if (!h) {
         patch($("#tiles"), [0, 1, 2, 3].map((i) => `<div class="tile" data-key="sk${i}"><div class="sk" style="height:11px;width:50%"></div><div class="sk" style="height:30px;margin:10px 0 8px;width:70%"></div><div class="sk" style="height:11px;width:60%"></div></div>`).join(""))
@@ -2550,7 +2605,7 @@ function renderActivity() {
     const req = tot.requests || 0
     const catMeter = CATS.map((c) => `<i style="width:${tot.total_tokens ? round(((tot[c.tok] || 0) / tot.total_tokens) * 100, 2) : 0}%;background:${c.color}" title="${esc(c.label)}"></i>`).join("")
     patch($("#tiles"), [
-        tile("cost", "Est. API cost", esc(fmtUsd(tot.cost_usd || 0)), unpriced.length ? `<span class="pill pill-unpriced">${unpriced.length} unpriced</span><span>excluded from cost</span>` : `<span>at API list prices</span>`),
+        tile("cost", "Est. API cost", esc(fmtUsd(tot.cost_usd || 0)), unpriced.length ? `<span class="pill pill-unpriced">${unpriced.length} unpriced</span><span>excluded from cost</span>` : costRangeNote(tot) ? `<span title="${esc(costRangeNote(tot))}">${tot.cost_max_usd > tot.cost_usd ? `up to ${esc(fmtUsd(tot.cost_max_usd))}, ` : ""}some cache prices assumed</span>` : `<span>at API list prices</span>`),
         tile("tokens", "Tokens", esc(fmtTok(tot.total_tokens || 0)), `<span>in ${esc(fmtTok(tot.input_tokens || 0))}</span><span>out ${esc(fmtTok(tot.output_tokens || 0))}</span>`, `<div class="tile-meter" aria-hidden="true">${catMeter}</div>`),
         tile("cache", "Cache hit share", esc(pct1Fmt.format(hit)), `<span>of prompt tokens read from cache</span>`, `<div class="tile-meter" aria-hidden="true"><i style="width:${round(hit * 100, 2)}%;background:${CATS[1].color}"></i></div>`),
         tile("req", "Requests", esc(nf.format(req)), `<span>${req ? `${esc(fmtTok((tot.total_tokens || 0) / req))} tokens / request` : "no requests"}</span>`),
@@ -2582,7 +2637,7 @@ function renderActivity() {
             <td class="col-prov"><span class="prov-tag">${esc(m.provider)}</span></td>
             <td class="num col-req">${esc(nf.format(m.requests || 0))}</td>
             <td class="num">${esc(fmtTok(m.total_tokens || 0))}</td>
-            <td class="num">${m.priced === false ? `<span class="unpriced" title="No price known; excluded from cost">Unpriced</span>` : esc(fmtUsd(m.cost_usd || 0))}</td>
+            <td class="num">${m.priced === false ? `<span class="unpriced" title="No price known; excluded from cost">Unpriced</span>` : `${esc(fmtUsd(m.cost_usd || 0))}${costRangeNote(m) ? ` <span class="unpriced" title="${esc(costRangeNote(m))}">min.</span>` : ""}`}</td>
             <td><div class="share"><div class="share-bar" aria-hidden="true"><i style="width:${round(share * 100, 2)}%"></i></div><span>${m.priced === false ? "—" : esc(pctFmt.format(share))}</span></div></td>
         </tr>`
     }).join("")
