@@ -291,10 +291,10 @@ func (s *Store) History(ctx context.Context, q HistoryQuery, rates RateTable) (*
 		if gap.From.Before(end) && gap.To.After(first) {
 			// Report only the part inside the range.
 			if gap.From.Before(first) {
-				gap.From = first.UTC()
+				gap.From, gap.Requests = first.UTC(), 0
 			}
 			if gap.To.After(end) {
-				gap.To = end.UTC()
+				gap.To, gap.Requests = end.UTC(), 0
 			}
 			result.Gaps = append(result.Gaps, gap)
 		}

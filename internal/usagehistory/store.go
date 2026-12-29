@@ -355,7 +355,7 @@ func (s *Store) close(clean bool) error {
 		if buffered := s.bufferedRequests(); buffered > 0 || (errClose != nil && s.fallbackDir != "") {
 			if errSpill := within(closeTimeout, func() error { return s.spill(clean) }); errSpill != nil {
 				errClose = errors.Join(errClose, fmt.Errorf("usage history: %d requests lost: %w", buffered, errSpill))
-			} else {
+			} else if s.Health().FallbackThrough != nil {
 				log.WithError(errClose).WithField("requests", buffered).Warn("usage history: unsaved usage kept in the fallback file")
 				errClose = nil
 			}
@@ -510,12 +510,17 @@ func (s *Store) saved(last *batch) {
 	})
 	s.savedThrough = last.Through
 	obsolete := s.spillSeq > 0 && last.Seq >= s.spillSeq
-	if obsolete {
-		s.spillSeq, s.spillThrough = 0, time.Time{}
-	}
 	s.mu.Unlock()
-	if obsolete {
-		s.removeSpill()
+	if !obsolete {
+		return
+	}
+	if errRemove := within(closeTimeout, func() error {
+		s.spillMu.Lock()
+		defer s.spillMu.Unlock()
+		return s.removeObsoleteSpill()
+	}); errRemove != nil {
+		// A file that stays is harmless: its batches are in the database.
+		log.WithError(errRemove).Warn("usage history: remove fallback file")
 	}
 }
 

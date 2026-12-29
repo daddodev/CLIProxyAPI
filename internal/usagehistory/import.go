@@ -218,6 +218,11 @@ func openReadOnly(path string) (*sql.DB, error) {
 		uriPath = "/" + uriPath
 	}
 	u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
+	// Without a write-ahead log nobody has the database open. SQLite would
+	// create one even to read, which fails or leaves files behind.
+	if _, errStat := os.Stat(path + "-wal"); errors.Is(errStat, os.ErrNotExist) {
+		u.RawQuery += "&immutable=1"
+	}
 	return sql.Open("sqlite", u.String())
 }
 

@@ -92,6 +92,8 @@ Only name homes whose sessions use this proxy. Repeating the import adds nothing
 The dashboard then shows the period as filled in from transcripts, because usage
 by other clients in it stays unknown. If a fallback file exists for the period,
 start the proxy with it first: it has all clients' usage and transcripts do not.
+Wait until the dashboard no longer says that usage is not being saved. The import
+cannot see usage a running proxy still holds in memory and would count it twice.
 
 ## Check the history against the transcripts
 

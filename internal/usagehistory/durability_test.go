@@ -501,4 +501,7 @@ func TestReadHistoryLeavesTheDatabaseAlone(t *testing.T) {
 	if errRead != nil || string(before) != string(after) {
 		t.Fatalf("the database changed: %v", errRead)
 	}
+	if files, errGlob := filepath.Glob(path + "*"); errGlob != nil || len(files) != 1 {
+		t.Fatalf("reading left files behind: %v", files)
+	}
 }

@@ -71,8 +71,8 @@ func TestReplaySkipsAPeriodRecoveredFromTranscripts(t *testing.T) {
 		if got := hourHistory(t, back, 1).Totals.Requests; got != 1 {
 			t.Fatalf("one request is stored %d times", got)
 		}
-		if _, errStat := os.Stat(first.spillPath() + ".skipped"); errStat != nil {
-			t.Fatalf("the skipped file must be kept: %v", errStat)
+		if skipped, _ := filepath.Glob(filepath.Join(dir, "*.skipped")); len(skipped) != 1 {
+			t.Fatalf("the skipped file must be kept, found %v", skipped)
 		}
 	}
 }
@@ -197,5 +197,104 @@ func TestWritesWaitForAnImport(t *testing.T) {
 	}
 	if errFlush := <-flushed; errFlush != nil {
 		t.Fatal(errFlush)
+	}
+}
+
+func TestReplaySkipsAPeriodWithAnInterruptedRecovery(t *testing.T) {
+	path, dir := filepath.Join(t.TempDir(), "usage.db"), t.TempDir()
+	clock := &testClock{testHour}
+	first := openManualStore(t, path, dir, clock)
+	mustFlush(t, first)
+	execSQL(t, first, breakWrites)
+	clock.at = testHour.Add(time.Hour)
+	addRequests(first, testHour.Add(10*time.Minute), 3)
+	if errSpill := first.spill(false); errSpill != nil {
+		t.Fatal(errSpill)
+	}
+	execSQL(t, first, repairWrites)
+	// The import committed a batch and stopped before it recorded the gap.
+	first.closeDatabases()
+	importing := openManualStore(t, path, "", clock)
+	mustFlush(t, importing)
+	importing.add(testHour.Add(10*time.Minute), "claude", "claude-opus-4-5", importedAuthIndex, TierStandard, "", Counters{Requests: 2})
+	mustFlush(t, importing)
+	importing.closeDatabases()
+
+	back := openManualStore(t, path, dir, clock)
+	mustFlush(t, back)
+	if got := hourHistory(t, back, 1).Totals.Requests; got != 2 {
+		t.Fatalf("requests = %d, want only the 2 imported ones", got)
+	}
+}
+
+func TestReplayKeepsANewerFileOfALiveProcess(t *testing.T) {
+	path, dir := filepath.Join(t.TempDir(), "usage.db"), t.TempDir()
+	clock := &testClock{testHour}
+	old := openManualStore(t, path, dir, clock)
+	mustFlush(t, old)
+	addRequests(old, testHour, 2)
+	if errSpill := old.spill(false); errSpill != nil {
+		t.Fatal(errSpill)
+	}
+	// Another writer holds the lock, so the replay waits inside its transaction.
+	blocker, errOpen := openDatabase(path, immediateLock)
+	if errOpen != nil {
+		t.Fatal(errOpen)
+	}
+	defer func() { _ = blocker.Close() }()
+	holding, errBegin := blocker.Begin()
+	if errBegin != nil {
+		t.Fatal(errBegin)
+	}
+	replacement := openManualStore(t, path, dir, clock)
+	replayed := make(chan error, 1)
+	go func() { replayed <- replacement.replayFile(old.spillPath()) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, errStat := os.Stat(old.spillPath()); os.IsNotExist(errStat) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the replay did not claim the file")
+		}
+	}
+	addRequests(old, testHour, 3)
+	if errSpill := old.spill(true); errSpill != nil {
+		t.Fatal(errSpill)
+	}
+	if errRollback := holding.Rollback(); errRollback != nil {
+		t.Fatal(errRollback)
+	}
+	if errReplay := <-replayed; errReplay != nil {
+		t.Fatal(errReplay)
+	}
+	old.closeDatabases()
+	next := openManualStore(t, path, dir, clock)
+	mustFlush(t, next)
+	if got := hourHistory(t, next, 1).Totals.Requests; got != 5 {
+		t.Fatalf("requests = %d, want 5", got)
+	}
+}
+
+func TestSavingNeverDeletesANewerFallbackFile(t *testing.T) {
+	store := openManualStore(t, filepath.Join(t.TempDir(), "usage.db"), t.TempDir(), &testClock{testHour})
+	mustFlush(t, store)
+	for round := range 300 {
+		addRequests(store, testHour, 1)
+		saved := store.seal(true)
+		if errSpill := store.spill(false); errSpill != nil {
+			t.Fatal(errSpill)
+		}
+		addRequests(store, testHour, 1)
+		done := make(chan struct{})
+		go func() { store.saved(saved[len(saved)-1]); close(done) }()
+		if errSpill := store.spill(false); errSpill != nil {
+			t.Fatal(errSpill)
+		}
+		<-done
+		_, errStat := os.Stat(store.spillPath())
+		if promised := store.Health().FallbackThrough != nil; promised != (errStat == nil) || !promised {
+			t.Fatalf("round %d: health promises a copy = %v, file = %v", round, promised, errStat)
+		}
+		store.saved(store.seal(true)[0])
 	}
 }

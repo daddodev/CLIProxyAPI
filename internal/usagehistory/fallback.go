@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -93,16 +94,31 @@ func (s *Store) spill(clean bool) error {
 	if errWrite := writeFileSynced(s.spillPath(), data); errWrite != nil {
 		return fmt.Errorf("write fallback file: %w", errWrite)
 	}
-	last := file.Batches[len(file.Batches)-1].Seq
 	s.mu.Lock()
+	s.spillSeq, s.spillThrough = file.Batches[len(file.Batches)-1].Seq, file.Through
+	s.mu.Unlock()
 	// The writer may have caught up in the meantime.
-	obsolete := len(s.sealed) == 0 || s.sealed[0].Seq > last
-	if !obsolete {
-		s.spillSeq, s.spillThrough = last, file.Through
+	return s.removeObsoleteSpill()
+}
+
+// removeObsoleteSpill deletes the fallback file once all its batches are saved.
+// The caller holds spillMu, so the file cannot be replaced by a newer one.
+func (s *Store) removeObsoleteSpill() error {
+	s.mu.Lock()
+	obsolete := s.spillSeq > 0 && (len(s.sealed) == 0 || s.sealed[0].Seq > s.spillSeq)
+	if obsolete {
+		s.spillSeq, s.spillThrough = 0, time.Time{}
 	}
 	s.mu.Unlock()
-	if obsolete {
-		s.removeSpill()
+	if !obsolete {
+		return nil
+	}
+	return removeIfExists(s.spillPath())
+}
+
+func removeIfExists(path string) error {
+	if errRemove := os.Remove(path); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+		return errRemove
 	}
 	return nil
 }
@@ -123,27 +139,20 @@ func writeFileSynced(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// removeSpill deletes a fallback file whose batches are all saved. A file that
-// survives is harmless: its batch numbers are already in the database.
-func (s *Store) removeSpill() {
-	errRemove := within(closeTimeout, func() error { return os.Remove(s.spillPath()) })
-	if errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
-		log.WithError(errRemove).Warn("usage history: remove fallback file")
-	}
-}
-
 // replayFallback saves what earlier sessions could not. A file that cannot be
 // replayed stays in place for the next start and never stops new recording.
 func (s *Store) replayFallback() {
 	if s.fallbackDir == "" {
 		return
 	}
-	paths, errGlob := filepath.Glob(filepath.Join(s.fallbackDir, "usage-history-*.json"))
-	if errGlob != nil {
+	pattern := filepath.Join(s.fallbackDir, "usage-history-*")
+	paths, errGlob := filepath.Glob(pattern + ".json")
+	claimed, errClaimed := filepath.Glob(pattern + claimedSuffix)
+	if errGlob = errors.Join(errGlob, errClaimed); errGlob != nil {
 		log.WithError(errGlob).Error("usage history: list fallback files")
 		return
 	}
-	for _, path := range paths {
+	for _, path := range append(claimed, paths...) {
 		if path == s.spillPath() {
 			continue
 		}
@@ -152,6 +161,10 @@ func (s *Store) replayFallback() {
 		}
 	}
 }
+
+// claimedSuffix marks a file that is being replayed. The next start picks up a
+// claimed file whose replay did not finish.
+const claimedSuffix = ".claimed"
 
 func (s *Store) replayFile(path string) error {
 	data, errRead := os.ReadFile(path)
@@ -168,6 +181,15 @@ func (s *Store) replayFile(path string) error {
 	if file.Session == "" || len(file.Batches) == 0 {
 		return errors.New("it has no session or no usage")
 	}
+	if !strings.HasSuffix(path, claimedSuffix) {
+		// Its process may still run and write a newer file under the same name.
+		// Move this one away, and read it again in case that just happened.
+		claimed := strings.TrimSuffix(path, ".json") + "." + s.session + claimedSuffix
+		if errClaim := os.Rename(path, claimed); errClaim != nil {
+			return errClaim
+		}
+		return s.replayFile(claimed)
+	}
 	tx, errBegin := s.db.Begin()
 	if errBegin != nil {
 		return errBegin
@@ -177,14 +199,24 @@ func (s *Store) replayFile(path string) error {
 		return errSession
 	}
 	// Transcripts may already have supplied the same requests, and rollups
-	// cannot tell. Keep the file for a decision by hand.
+	// cannot tell. An interrupted import leaves rows without a recovered gap.
 	var recovered bool
-	if errCheck := tx.QueryRow(`SELECT seq < ? AND EXISTS (SELECT 1 FROM usage_gaps WHERE kind = ? AND start <= ? AND end > seen)
-		FROM usage_sessions WHERE id = ?`, file.Batches[len(file.Batches)-1].Seq, gapRecovered, file.Through.Unix(), file.Session).Scan(&recovered); errCheck != nil {
+	through := file.Through.Unix()
+	if errCheck := tx.QueryRow(`SELECT seq < ? AND (
+			EXISTS (SELECT 1 FROM usage_gaps WHERE kind = ? AND start <= ? AND end > seen)
+			OR EXISTS (SELECT 1 FROM usage_minute WHERE auth_index = ? AND bucket <= ? AND bucket + 60 > seen)
+			OR EXISTS (SELECT 1 FROM usage_hour WHERE auth_index = ? AND bucket <= ? AND bucket + 3600 > seen))
+		FROM usage_sessions WHERE id = ?`, file.Batches[len(file.Batches)-1].Seq, gapRecovered, through,
+		importedAuthIndex, through, importedAuthIndex, through, file.Session).Scan(&recovered); errCheck != nil {
 		return errCheck
 	}
 	if recovered {
-		return errors.Join(errors.New("its period was already recovered from transcripts; kept as "+filepath.Base(path)+".skipped"), os.Rename(path, path+".skipped"))
+		// Keep the session, whose unsaved time stays missing, and the file.
+		if errCommit := tx.Commit(); errCommit != nil {
+			return errCommit
+		}
+		skipped := path + ".skipped"
+		return errors.Join(errors.New("transcripts were already imported for its period; kept as "+filepath.Base(skipped)), os.Rename(path, skipped))
 	}
 	var requests int64
 	for _, saved := range file.Batches {
@@ -204,5 +236,5 @@ func (s *Store) replayFile(path string) error {
 		return errCommit
 	}
 	log.WithField("requests", requests).Info("usage history: recovered usage from a fallback file")
-	return os.Remove(path)
+	return removeIfExists(path)
 }

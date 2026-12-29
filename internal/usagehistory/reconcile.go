@@ -121,10 +121,10 @@ func Reconcile(ctx context.Context, history *HistoryResult, requested []ImportSo
 		}
 		return rows[key]
 	}
-	coverage := make(map[int64]string)
+	coverage := make(map[int64]Coverage)
 	for _, bucket := range history.Buckets {
 		if bucket.Coverage != nil {
-			coverage[bucket.Start.Unix()] = bucket.Coverage.Status
+			coverage[bucket.Start.Unix()] = *bucket.Coverage
 		}
 		for _, entry := range bucket.Series {
 			row(bucket.Start, entry.Model).History.add(UsageTotals{entry.Requests, entry.TotalTokens, entry.CacheWrite1h, entry.CostUSD})
@@ -164,11 +164,13 @@ func Reconcile(ctx context.Context, history *HistoryResult, requested []ImportSo
 		return 0
 	}
 	for key, r := range rows {
-		r.Coverage = coverage[key.hour]
+		known := coverage[key.hour]
+		r.Coverage = known.Status
 		allowed := tolerance * float64(r.Transcripts.Tokens)
 		missing := float64(r.Transcripts.Tokens - r.History.Tokens)
 		var straddling float64
-		if r.Coverage != CoverageMissing && r.Coverage != CoverageUnsaved {
+		// A crash of a few seconds does not explain a missing hour.
+		if known.Status != CoverageMissing || known.Seconds < 60 {
 			straddling = min(surplus(reconcileKey{key.hour - 3600, key.model}), float64(r.early))
 		}
 		switch {
