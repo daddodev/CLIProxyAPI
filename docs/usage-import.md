@@ -72,6 +72,40 @@ Deduplication keys and token rollups commit together in batches. If an import
 fails or is interrupted, rerun it: completed batches remain and uncommitted
 batches are retried. Usage older than seven days is stored at hourly resolution.
 
+## Recover a lost period
+
+When the history could not be saved for a while, `--from` and `--to` import that
+period from the transcripts even though it lies after the normal cutoff:
+
+```bash
+./cli-proxy-api usage-import --database /path/usage-history.db \
+  --claude-home ~/.claude-cliproxy --codex-home ~/.codex-cliproxy \
+  --from 2026-12-28T08:10:20+01:00 --to 2026-12-28T23:40:00+01:00 --dry-run
+```
+
+Start just after the last answer that was saved and end when recording resumed.
+The command refuses a period with live usage in any full minute (or full hour,
+for compacted history). Usage in a partial minute at either end is not checked.
+Only name homes whose sessions use this proxy. Repeating the import adds nothing.
+The dashboard then shows the period as filled in from transcripts, because usage
+by other clients in it stays unknown.
+
+## Check the history against the transcripts
+
+`usage-reconcile` compares the history with local transcripts by hour and model:
+
+```bash
+CLIPROXY_MANAGEMENT_KEY=... ./cli-proxy-api usage-reconcile \
+  --url https://proxy.example.com --claude-home ~/.claude-cliproxy --codex-home ~/.codex-cliproxy
+```
+
+It covers the last 24 hours unless `--from` and `--to` are set. Use `--database`
+to check a file instead; the command reads a private copy. `short` means the
+history lacks more than `--tolerance` (5%) of the transcript tokens, and the exit
+status is then 3. `extra` is normal: other clients have no local transcripts, and
+Claude Code does not log the model call behind each web search or fetch. `--json` prints
+the same rows for scripts.
+
 ## Results and limitations
 
 The command prints a JSON summary with the effective `before` cutoff, files

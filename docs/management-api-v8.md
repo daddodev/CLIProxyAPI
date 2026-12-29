@@ -184,7 +184,7 @@ retain the corresponding business operation's fields.
 | `/observability/usage/queue` | GET | Get queued usage events. |
 | `/observability/usage/limits` | GET | Get observed subscription usage and reset credits. |
 | `/observability/usage/limits/reset` | POST | Redeem a provider reset credit. |
-| `/observability/usage/history` | GET | Get persisted token and cost history. |
+| `/observability/usage/history` | GET | Get persisted token and cost history, with recorder `health` and data `gaps` (see [usage reliability](usage-reliability.md)). |
 | `/observability/usage/stream` | GET | Stream dashboard snapshots over SSE. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |
 | `/credentials/models` | GET | Get credential models. |
