@@ -341,6 +341,11 @@ func TestTurningHistoryOffLeavesAGap(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	cfg := &config.Config{}
 	cfg.UsageHistory.Path = path
+	// A fresh price file keeps the test off the network.
+	if errWrite := os.WriteFile(filepath.Join(filepath.Dir(path), pricingCacheFileName),
+		[]byte(`{"m": {"input_cost_per_token": 1, "output_cost_per_token": 1}}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
 	disabled := &config.Config{}
 	disabled.UsageHistory.Disabled = true
 	Start(cfg)
