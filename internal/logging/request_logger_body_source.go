@@ -14,9 +14,12 @@ import (
 // FileBodySource stores large log sections as ordered temp-file parts.
 type FileBodySource struct {
 	mu      sync.Mutex
+	baseDir string
 	dir     string
 	paths   []string
 	cleaned bool
+	// reserved is this source's share of the capture limit.
+	reserved int64
 }
 
 // NewFileBodySourceInDir creates a temp-backed source under baseDir.
@@ -26,14 +29,11 @@ func NewFileBodySourceInDir(baseDir string, prefix string) (*FileBodySource, err
 	if baseDir == "" {
 		return nil, fmt.Errorf("base directory is required")
 	}
-	if errMkdir := os.MkdirAll(baseDir, 0755); errMkdir != nil {
-		return nil, errMkdir
-	}
-	dir, errCreate := os.MkdirTemp(baseDir, "request-log-parts-"+prefix+"-*")
+	dir, errCreate := openCaptureDir(baseDir, prefix)
 	if errCreate != nil {
 		return nil, errCreate
 	}
-	return &FileBodySource{dir: dir}, nil
+	return &FileBodySource{baseDir: baseDir, dir: dir}, nil
 }
 
 func sanitizeTempPrefix(prefix string) string {
@@ -63,6 +63,38 @@ func sanitizeTempPrefix(prefix string) string {
 	return out
 }
 
+// Reserve claims n bytes of the capture limit before they are written. Cleanup
+// gives them back.
+func (s *FileBodySource) Reserve(n int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reserveLocked(n)
+}
+
+func (s *FileBodySource) reserveLocked(n int64) error {
+	if s.cleaned {
+		return fmt.Errorf("file body source has been cleaned")
+	}
+	if errReserve := reserveCaptureBytes(n); errReserve != nil {
+		return errReserve
+	}
+	s.reserved += n
+	return nil
+}
+
+// reservingWriter claims every chunk before writing it. Its source is locked.
+type reservingWriter struct {
+	source *FileBodySource
+	file   *os.File
+}
+
+func (w reservingWriter) Write(data []byte) (int, error) {
+	if errReserve := w.source.reserveLocked(int64(len(data))); errReserve != nil {
+		return 0, errReserve
+	}
+	return w.file.Write(data)
+}
+
 // CreatePart creates one ordered detail log part.
 func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
 	if s == nil {
@@ -90,6 +122,9 @@ func (s *FileBodySource) AppendPart(data []byte) error {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
 		return nil
+	}
+	if errReserve := s.Reserve(int64(len(data))); errReserve != nil {
+		return errReserve
 	}
 	file, errCreate := s.CreatePart("part")
 	if errCreate != nil {
@@ -135,7 +170,7 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 		return errOpen
 	}
 
-	_, writeErr := file.Write(data)
+	_, writeErr := reservingWriter{s, file}.Write(data)
 	if errClose := file.Close(); errClose != nil {
 		if writeErr == nil {
 			writeErr = errClose
@@ -175,7 +210,7 @@ func (s *FileBodySource) AppendWriterTo(w io.WriterTo) (int64, error) {
 		return 0, errOpen
 	}
 
-	written, writeErr := w.WriteTo(file)
+	written, writeErr := w.WriteTo(reservingWriter{s, file})
 	if errClose := file.Close(); errClose != nil {
 		if writeErr == nil {
 			writeErr = errClose
@@ -308,6 +343,8 @@ func (s *FileBodySource) Cleanup() error {
 	dir := s.dir
 	s.paths = nil
 	s.cleaned = true
+	captureBytes.Add(-s.reserved)
+	s.reserved = 0
 	s.mu.Unlock()
 
 	var firstErr error
@@ -317,7 +354,7 @@ func (s *FileBodySource) Cleanup() error {
 		}
 	}
 	if dir != "" {
-		if errRemove := os.RemoveAll(dir); errRemove != nil && firstErr == nil {
+		if errRemove := closeCaptureDir(s.baseDir, dir); errRemove != nil && firstErr == nil {
 			firstErr = errRemove
 		}
 	}

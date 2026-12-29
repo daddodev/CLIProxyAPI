@@ -4268,7 +4268,7 @@ func testServerResponsesWebsocketReauthorizesEachTurn(t *testing.T, requestLog b
 		}
 		var logCount int
 		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasPrefix(entry.Name(), "request-log-parts-") {
+			if strings.HasSuffix(entry.Name(), ".tmp") || strings.HasPrefix(entry.Name(), "request-captures-") {
 				t.Errorf("request log temporary entry remains after handler completion: %s", entry.Name())
 			}
 			if strings.HasSuffix(entry.Name(), ".log") {

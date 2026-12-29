@@ -229,19 +229,10 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 		c.source = source
 		c.file = file
 		if c.memBuf.Len() > 0 {
-			buffered := c.memBuf.Bytes()
-			writtenBuf, errWriteBuf := c.file.Write(buffered)
-			if errWriteBuf != nil {
-				c.captureErr = errWriteBuf
-			} else if writtenBuf != len(buffered) {
-				c.captureErr = io.ErrShortWrite
-			}
+			_, errWriteBuf := c.writeFile(c.memBuf.Bytes())
 			c.memBuf = bytes.Buffer{}
-			if c.captureErr != nil {
-				if errClose := c.file.Close(); errClose != nil {
-					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
-				}
-				c.file = nil
+			if errWriteBuf != nil {
+				c.abandon(errWriteBuf)
 				return n, errRead
 			}
 		}
@@ -250,20 +241,26 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 	if c.file == nil {
 		return n, errRead
 	}
-	written, errWrite := c.file.Write(chunk)
+	written, errWrite := c.writeFile(chunk)
 	c.bytesCaptured += int64(written)
 	if errWrite != nil {
-		c.captureErr = errWrite
-	} else if int64(written) != writeLength {
-		c.captureErr = io.ErrShortWrite
-	}
-	if c.captureErr != nil {
-		if errClose := c.file.Close(); errClose != nil {
-			c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
-		}
-		c.file = nil
+		c.abandon(errWrite)
 	}
 	return n, errRead
+}
+
+func (c *deferredRequestBodyCapture) writeFile(data []byte) (int, error) {
+	if errReserve := c.source.Reserve(int64(len(data))); errReserve != nil {
+		return 0, errReserve
+	}
+	return c.file.Write(data)
+}
+
+// abandon gives up on a capture that cannot be written, for example because the
+// disk is full, and frees its space at once. The request itself goes on.
+func (c *deferredRequestBodyCapture) abandon(cause error) {
+	c.captureErr = errors.Join(cause, c.file.Close(), c.source.Cleanup())
+	c.file, c.source = nil, nil
 }
 
 func (c *deferredRequestBodyCapture) Close() error {
