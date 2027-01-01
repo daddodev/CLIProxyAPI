@@ -263,7 +263,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
 	if !isContinuationReq {
-		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+		if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 			return resp, errThinking
 		}
 	}
@@ -272,7 +272,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	ctx = helps.WithPayloadFinalizer(ctx, finalize)
 	e.obfuscateSensitiveWordsDoc(doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
@@ -669,9 +669,9 @@ unaryLegLoop:
 					retryAfter *time.Duration
 				)
 				if isContinuationLeg {
-					retryable, retryAfter = e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, httpResp.Header, unwrappedBody)
+					retryable, retryAfter = e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, httpResp.Header, bodyBytes)
 				} else {
-					retryable, retryAfter = e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, httpResp.Header, unwrappedBody)
+					retryable, retryAfter = e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, httpResp.Header, bodyBytes)
 				}
 				if retryable && attempt < maxRetries {
 					backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
@@ -695,8 +695,8 @@ unaryLegLoop:
 				if usingAICode && statusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, "application/json", unwrappedBody, false) {
 					e.evictRejectedAICodeAccessToken(auth, antigravityBearerTokenFromRequest(attemptReq))
 				}
-				err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, httpResp.Header, unwrappedBody, antigravityFailedAICodeToken(usingAICode, attemptReq))
-				err = annotateAntigravityUnauthorizedError(err, statusCode, retried401, usingAICode, httpResp.Header.Get("Content-Type"), unwrappedBody, false)
+				err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, httpResp.Header, bodyBytes, antigravityFailedAICodeToken(usingAICode, attemptReq))
+				err = annotateAntigravityUnauthorizedError(err, statusCode, retried401, usingAICode, httpResp.Header.Get("Content-Type"), bodyBytes, false)
 				helps.RecordAPIResponseError(ctx, e.cfg, err)
 				return resp, err
 			}
@@ -829,6 +829,7 @@ unaryLegLoop:
 		replayRequestPayload = canonicalTranslated
 	}
 	settleAntigravityUnaryContinuationReplay(ctx, antigravitySignatureOwnershipScope(auth), incomingContToken, isNativePassthrough, sawCont, contTok, replayScope, replayRequestPayload, rawResponseBody)
+	clearAntigravityTransientNotFoundBackoff(auth, selection.ID)
 	if useCredits {
 		clearAntigravityCreditsFailureState(auth)
 	}
@@ -1001,7 +1002,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
 	if !isContinuationReq {
-		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
+		if errThinking := helps.ApplyAntigravityRequestThinkingDocContext(ctx, doc, req, opts, selection); errThinking != nil {
 			return resp, errThinking
 		}
 	}
@@ -1010,7 +1011,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	ctx = helps.WithPayloadFinalizer(ctx, finalize)
 	e.obfuscateSensitiveWordsDoc(doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
-	sanitizeAntigravityGeminiRequestSignaturesDoc(selection.ID, doc)
+	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
 
 	useCredits := cliproxyauth.AntigravityCreditsRequested(ctx) && antigravityCreditsRetryEnabled(e.cfg)
 
@@ -1443,9 +1444,9 @@ claudeLegLoop:
 						var retryable bool
 						var retryAfter *time.Duration
 						if isContinuationLeg {
-							retryable, retryAfter = e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, unwrappedPayload)
+							retryable, retryAfter = e.shouldAntigravityContinuationLegRetry(ctx, auth, statusCode, nil, payload)
 						} else {
-							retryable, retryAfter = e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, unwrappedPayload)
+							retryable, retryAfter = e.shouldAntigravitySameAuthMicroRetry(ctx, auth, statusCode, nil, payload)
 						}
 						if retryable && attempt < maxRetries {
 							backoff := helps.AntigravityTPURetryBackoff(attempt, retryAfter)
@@ -1466,8 +1467,8 @@ claudeLegLoop:
 						if usingAICode && statusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, "application/json", unwrappedPayload, false) {
 							e.evictRejectedAICodeAccessToken(auth, antigravityBearerTokenFromRequest(attemptReq))
 						}
-						err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(httpResp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, attemptReq))
-						err = annotateAntigravityUnauthorizedError(err, statusCode, legRetried401, usingAICode, "application/json", unwrappedPayload, false)
+						err = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(httpResp.Header), payload, antigravityFailedAICodeToken(usingAICode, attemptReq))
+						err = annotateAntigravityUnauthorizedError(err, statusCode, legRetried401, usingAICode, "application/json", payload, false)
 						helps.RecordAPIResponseError(ctx, e.cfg, err)
 						reporter.PublishFailure(ctx, err)
 						return resp, err
@@ -1669,6 +1670,7 @@ claudeLegLoop:
 			}
 		}
 	}
+	clearAntigravityTransientNotFoundBackoff(auth, selection.ID)
 	if useCredits {
 		clearAntigravityCreditsFailureState(auth)
 	}

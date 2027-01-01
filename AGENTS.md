@@ -42,9 +42,11 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - `sdk/cliproxy/` — Embeddable SDK entry (service/builder/watchers/pipeline)
 - `test/` — Cross-module integration tests
 
-## Shared Credential Logic
-- Implement shared credential rules once in CLIProxyAPI and expose them through its public SDK. CLIProxyAPIHome must call the SDK directly and keep only project-specific logic, such as persistence and cluster scheduling.
-- Verify that CLIProxyAPIHome inherits compatible rule changes for existing providers by updating only the CLIProxyAPI dependency in `go.mod`.
+## Shared Credential and Model Management
+- For every feature or fix, identify reusable credential and model management logic, including OAuth authorization flows, credential acquisition and lifecycle, model discovery, capabilities, and credential-model eligibility.
+- Implement shared logic once and expose it through the public SDK. CLIProxyAPI must reuse the same implementation.
+- Keep shared rules independent of server-specific state, storage, and execution orchestration. Accept caller-provided inputs where needed.
+- Add regression tests through public SDK APIs to verify shared behavior.
 
 ## Code Conventions
 - Keep changes small and simple (KISS)
@@ -68,5 +70,4 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
   - Management APICall timeouts, including usage probes and resets.
   - Public price table downloads, per-attempt remote model catalog fetches, and `cmd/fetch_antigravity_models` requests.
 - Avoid wall-clock `time.Sleep` in TTL, expiration, ordering, or cache-eviction unit tests due to platform timer granularity (e.g. Windows default timer resolution of ~15.6ms) and CI jitter under load; prefer controllable clocks (`nowFunc` / mock clock), explicit timestamp manipulation, or deterministic synchronization primitives.
-- Note: if modifying features that involve CLIProxyAPIHome, check if corresponding updates are needed in the CLIProxyAPIHome repository.
 - Endpoints under the `/v0/management` base URL are deprecated and no longer maintained. For any feature changes, do not modify endpoints under `/v0/management` unless necessary to fix compilation errors.
